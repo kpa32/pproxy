@@ -704,6 +704,338 @@ fn auto_inject_rule_injects_once_and_does_not_reenable_paused_process() {
     assert_eq!(connects, vec!["auto-e2e.invalid:9001".to_string()]);
 }
 
+#[test]
+fn apply_rule_now_reenables_paused_resident_hook_and_switches_egress() {
+    let dir = TempDir::new("apply-rule-now");
+    let mock_a = MockProxy::start(MockConfig::default()).unwrap();
+    let mock_b = MockProxy::start(MockConfig::default()).unwrap();
+    let engine = engine_with(&dir, false);
+    let profile_a = add_socks5(&engine, &mock_a, "", "");
+    let profile_b = engine
+        .add_profile(ProxyProfile::new(
+            "mock-socks5-b",
+            ProxyProtocol::Socks5,
+            "127.0.0.1",
+            mock_b.addr().port(),
+            "",
+            "",
+        ))
+        .unwrap();
+
+    // Unique executable name so the rule matches only this target.
+    let copied = dir
+        .0
+        .join(format!("pproxy-ruleapply-{}.exe", std::process::id()));
+    std::fs::copy(target_exe(), &copied).unwrap();
+    let rule_name = copied.file_name().unwrap().to_string_lossy().to_string();
+
+    let mut target = TargetProcess::spawn(
+        &copied,
+        &[
+            "multi",
+            "tcp",
+            "rule-apply-a.invalid",
+            "9001",
+            "rule-apply-b.invalid",
+            "9002",
+        ],
+    )
+    .unwrap();
+    target.expect_line(READY_TIMEOUT, "READY").unwrap();
+
+    // Inject, then pause so the hook is resident but Disabled (simulates an
+    // already-running app that was paused before the rule was added).
+    engine.inject_process(target.pid(), &profile_a).unwrap();
+    wait_active(&engine, target.pid()).unwrap();
+    let base = module_base(target.pid(), HOOK_MODULE).expect("hook DLL loaded");
+    engine.stop_process(target.pid()).unwrap();
+    assert_eq!(
+        engine.session(target.pid()).map(|s| s.state),
+        Some(SessionState::Disabled)
+    );
+
+    // Adding a rule for the running app and applying it must re-enable the
+    // resident hook without injecting the DLL again.
+    engine.upsert_rule(&rule_name, &profile_b, true).unwrap();
+    let outcome = engine.apply_rule_now(&rule_name);
+    assert_eq!(outcome.matched, 1, "outcome: {outcome:?}");
+    assert_eq!(outcome.activated, 1, "outcome: {outcome:?}");
+    assert_eq!(outcome.updated, 0, "outcome: {outcome:?}");
+    assert_eq!(outcome.failed, 0, "outcome: {outcome:?}");
+    wait_active(&engine, target.pid()).unwrap();
+    assert_eq!(module_base(target.pid(), HOOK_MODULE), Some(base));
+    assert!(
+        !engine
+            .logs_since(0)
+            .iter()
+            .any(|entry| entry.message.contains("自动注入 hook")),
+        "must reuse the resident hook, logs:\n{:#?}",
+        engine.logs_since(0)
+    );
+    assert_eq!(
+        engine.session(target.pid()).map(|s| s.profile_id),
+        Some(profile_b.clone())
+    );
+
+    target.send_line("go").unwrap();
+    let result = target.next_line(RESULT_TIMEOUT).unwrap();
+    assert!(
+        result.starts_with("RESULT1 OK"),
+        "unexpected result: {result}\nlogs:\n{:#?}",
+        engine.logs_since(0)
+    );
+    target.expect_line(READY_TIMEOUT, "READY").unwrap();
+
+    // Changing the rule's egress while the app stays running pushes an
+    // Update to the live session without re-enabling or re-injecting.
+    engine.upsert_rule(&rule_name, &profile_a, true).unwrap();
+    let outcome = engine.apply_rule_now(&rule_name);
+    assert_eq!(outcome.matched, 1, "outcome: {outcome:?}");
+    assert_eq!(outcome.activated, 0, "outcome: {outcome:?}");
+    assert_eq!(outcome.updated, 1, "outcome: {outcome:?}");
+    assert_eq!(outcome.failed, 0, "outcome: {outcome:?}");
+    assert_eq!(
+        engine.session(target.pid()).map(|s| s.profile_id),
+        Some(profile_a.clone())
+    );
+    // Let the hook's command thread apply the Update before the next request.
+    std::thread::sleep(Duration::from_millis(150));
+
+    target.send_line("go").unwrap();
+    let result2 = target.next_line(RESULT_TIMEOUT).unwrap();
+    assert!(
+        result2.starts_with("RESULT2 OK"),
+        "unexpected result: {result2}\nlogs:\n{:#?}",
+        engine.logs_since(0)
+    );
+    let status = target.wait_exit(Duration::from_secs(5)).unwrap();
+    assert!(status.success());
+
+    let connects = |mock: &MockProxy| -> Vec<String> {
+        mock.events()
+            .into_iter()
+            .filter_map(|event| match event {
+                ProxyEvent::Socks5Connect { target } => Some(target),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(
+        connects(&mock_a),
+        vec!["rule-apply-b.invalid:9002".to_string()],
+        "second step should use egress A after the rule was switched"
+    );
+    assert_eq!(
+        connects(&mock_b),
+        vec!["rule-apply-a.invalid:9001".to_string()],
+        "first step should use egress B from the newly applied rule"
+    );
+}
+
+#[test]
+fn apply_rule_now_handles_running_instances_with_and_without_resident_hook() {
+    let dir = TempDir::new("apply-rule-running");
+    let mock = MockProxy::start(MockConfig::default()).unwrap();
+    let engine = engine_with(&dir, false);
+    let profile_id = add_socks5(&engine, &mock, "", "");
+
+    let copied = dir
+        .0
+        .join(format!("pproxy-running-{}.exe", std::process::id()));
+    std::fs::copy(target_exe(), &copied).unwrap();
+    let rule_name = copied.file_name().unwrap().to_string_lossy().to_string();
+
+    // Two instances of the same executable: one already has a resident hook
+    // (paused), the other has never been touched.
+    let mut paused =
+        TargetProcess::spawn(&copied, &["one", "tcp", "running-paused.invalid", "9001"]).unwrap();
+    let mut fresh =
+        TargetProcess::spawn(&copied, &["one", "tcp", "running-fresh.invalid", "9002"]).unwrap();
+    paused.expect_line(READY_TIMEOUT, "READY").unwrap();
+    fresh.expect_line(READY_TIMEOUT, "READY").unwrap();
+
+    engine.inject_process(paused.pid(), &profile_id).unwrap();
+    wait_active(&engine, paused.pid()).unwrap();
+    let paused_base = module_base(paused.pid(), HOOK_MODULE).expect("hook DLL loaded");
+    engine.stop_process(paused.pid()).unwrap();
+    assert_eq!(
+        engine.session(paused.pid()).map(|s| s.state),
+        Some(SessionState::Disabled)
+    );
+    assert!(
+        engine.session(fresh.pid()).is_none(),
+        "fresh instance must not be injected yet"
+    );
+
+    engine.upsert_rule(&rule_name, &profile_id, true).unwrap();
+    let outcome = engine.apply_rule_now(&rule_name);
+    assert_eq!(outcome.matched, 2, "outcome: {outcome:?}");
+    assert_eq!(outcome.activated, 2, "outcome: {outcome:?}");
+    assert_eq!(outcome.updated, 0, "outcome: {outcome:?}");
+    assert_eq!(outcome.failed, 0, "outcome: {outcome:?}");
+
+    wait_active(&engine, paused.pid()).unwrap();
+    wait_active(&engine, fresh.pid()).unwrap();
+    assert_eq!(
+        module_base(paused.pid(), HOOK_MODULE),
+        Some(paused_base),
+        "paused instance must reuse its resident hook"
+    );
+    assert!(
+        module_base(fresh.pid(), HOOK_MODULE).is_some(),
+        "fresh instance should now have the hook loaded"
+    );
+
+    let logs = engine.logs_since(0);
+    assert!(
+        logs.iter()
+            .any(|entry| entry.pid == Some(paused.pid()) && entry.message.contains("自动启用代理")),
+        "paused instance should be re-enabled: {logs:#?}"
+    );
+    assert!(
+        !logs.iter().any(|entry| entry.pid == Some(paused.pid())
+            && entry.message.contains("自动注入 hook")),
+        "paused instance must not be injected again: {logs:#?}"
+    );
+    assert!(
+        logs.iter()
+            .any(|entry| entry.pid == Some(fresh.pid()) && entry.message.contains("自动注入 hook")),
+        "fresh instance should be injected once: {logs:#?}"
+    );
+
+    paused.send_line("go").unwrap();
+    let result = paused.next_line(RESULT_TIMEOUT).unwrap();
+    assert!(
+        result.starts_with("RESULT OK"),
+        "unexpected paused result: {result}\nlogs:\n{:#?}",
+        engine.logs_since(0)
+    );
+    fresh.send_line("go").unwrap();
+    let result = fresh.next_line(RESULT_TIMEOUT).unwrap();
+    assert!(
+        result.starts_with("RESULT OK"),
+        "unexpected fresh result: {result}\nlogs:\n{:#?}",
+        engine.logs_since(0)
+    );
+    assert!(paused.wait_exit(Duration::from_secs(5)).unwrap().success());
+    assert!(fresh.wait_exit(Duration::from_secs(5)).unwrap().success());
+
+    let connects: Vec<String> = mock
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            ProxyEvent::Socks5Connect { target } => Some(target),
+            _ => None,
+        })
+        .collect();
+    assert!(connects.contains(&"running-paused.invalid:9001".to_string()));
+    assert!(connects.contains(&"running-fresh.invalid:9002".to_string()));
+}
+
+#[test]
+fn apply_rules_now_respects_auto_inject_switches() {
+    let dir = TempDir::new("apply-rule-switches");
+    let mock = MockProxy::start(MockConfig::default()).unwrap();
+    let engine = engine_with(&dir, false);
+    let profile_id = add_socks5(&engine, &mock, "", "");
+
+    let copied_a = dir
+        .0
+        .join(format!("pproxy-switch-a-{}.exe", std::process::id()));
+    let copied_b = dir
+        .0
+        .join(format!("pproxy-switch-b-{}.exe", std::process::id()));
+    std::fs::copy(target_exe(), &copied_a).unwrap();
+    std::fs::copy(target_exe(), &copied_b).unwrap();
+    let name_a = copied_a.file_name().unwrap().to_string_lossy().to_string();
+    let name_b = copied_b.file_name().unwrap().to_string_lossy().to_string();
+
+    let mut target_a =
+        TargetProcess::spawn(&copied_a, &["one", "tcp", "switch-a.invalid", "9001"]).unwrap();
+    let mut target_b =
+        TargetProcess::spawn(&copied_b, &["one", "tcp", "switch-b.invalid", "9002"]).unwrap();
+    target_a.expect_line(READY_TIMEOUT, "READY").unwrap();
+    target_b.expect_line(READY_TIMEOUT, "READY").unwrap();
+
+    // Global auto-inject off: neither rule applies, even if the rule itself
+    // has auto_inject enabled.
+    let mut settings = engine.config().settings;
+    settings.auto_inject = false;
+    engine.set_settings(settings).unwrap();
+    engine.upsert_rule(&name_a, &profile_id, true).unwrap();
+    engine.upsert_rule(&name_b, &profile_id, false).unwrap();
+
+    let outcome = engine.apply_rules_now();
+    assert_eq!(outcome.matched, 0, "outcome: {outcome:?}");
+    assert_eq!(outcome.activated, 0, "outcome: {outcome:?}");
+    assert!(engine.session(target_a.pid()).is_none());
+    assert!(engine.session(target_b.pid()).is_none());
+
+    // Global switch on: only the rule with auto_inject enabled is applied.
+    let mut settings = engine.config().settings;
+    settings.auto_inject = true;
+    engine.set_settings(settings).unwrap();
+    let outcome = engine.apply_rule_now(&name_b);
+    assert_eq!(outcome.matched, 0, "outcome: {outcome:?}");
+    assert!(engine.session(target_b.pid()).is_none());
+
+    let outcome = engine.apply_rule_now(&name_a);
+    assert_eq!(outcome.matched, 1, "outcome: {outcome:?}");
+    assert_eq!(outcome.activated, 1, "outcome: {outcome:?}");
+    assert_eq!(outcome.failed, 0, "outcome: {outcome:?}");
+    wait_active(&engine, target_a.pid()).unwrap();
+    assert!(engine.session(target_b.pid()).is_none());
+
+    // Turning the second rule's auto_inject on and applying all rules must
+    // inject B while leaving the already-active A alone.
+    engine.upsert_rule(&name_b, &profile_id, true).unwrap();
+    let outcome = engine.apply_rules_now();
+    assert_eq!(outcome.matched, 2, "outcome: {outcome:?}");
+    assert_eq!(outcome.activated, 1, "outcome: {outcome:?}");
+    assert_eq!(outcome.updated, 0, "outcome: {outcome:?}");
+    assert_eq!(outcome.failed, 0, "outcome: {outcome:?}");
+    wait_active(&engine, target_a.pid()).unwrap();
+    wait_active(&engine, target_b.pid()).unwrap();
+
+    target_a.send_line("go").unwrap();
+    let result = target_a.next_line(RESULT_TIMEOUT).unwrap();
+    assert!(
+        result.starts_with("RESULT OK"),
+        "unexpected result A: {result}\nlogs:\n{:#?}",
+        engine.logs_since(0)
+    );
+    target_b.send_line("go").unwrap();
+    let result = target_b.next_line(RESULT_TIMEOUT).unwrap();
+    assert!(
+        result.starts_with("RESULT OK"),
+        "unexpected result B: {result}\nlogs:\n{:#?}",
+        engine.logs_since(0)
+    );
+    assert!(
+        target_a
+            .wait_exit(Duration::from_secs(5))
+            .unwrap()
+            .success()
+    );
+    assert!(
+        target_b
+            .wait_exit(Duration::from_secs(5))
+            .unwrap()
+            .success()
+    );
+
+    let connects: Vec<String> = mock
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            ProxyEvent::Socks5Connect { target } => Some(target),
+            _ => None,
+        })
+        .collect();
+    assert!(connects.contains(&"switch-a.invalid:9001".to_string()));
+    assert!(connects.contains(&"switch-b.invalid:9002".to_string()));
+}
+
 const FAILURE_COOLDOWN_WAIT: Duration = Duration::from_millis(5_300);
 
 #[test]

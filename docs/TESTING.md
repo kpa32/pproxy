@@ -50,6 +50,9 @@ cargo test -p pproxy-testkit --test e2e -- --nocapture
 | `wow64_x86_target_injects_proxies_and_toggles_without_unload` | 32 位 WOW64 靶机：通过 `pproxy-wow64.exe` 解析 32 位 `LoadLibraryW` / `FreeLibrary` 地址，注入 x86 Hook DLL，代理、暂停、恢复均不卸载模块 |
 | `remote_dns_disabled_leaves_resolution_local` | 关闭远程 DNS 后不拦截解析，不联系代理 |
 | `auto_inject_rule_injects_once_and_does_not_reenable_paused_process` | **目标进程启动前**创建规则；watcher 匹配启动的进程自动注入且只注入一次；重复扫描不重复注入；手动暂停后 watcher 不会自动恢复，且模块保持加载 |
+| `apply_rule_now_reenables_paused_resident_hook_and_switches_egress` | **目标已在运行**且常驻 Hook 处于暂停（`Disabled`）时添加规则并立即应用：复用原 Hook 重新启用（不重新注入、模块基址不变）；修改规则出口后向在线会话下发 `Update`，后续请求改走新出口 |
+| `apply_rule_now_handles_running_instances_with_and_without_resident_hook` | 同一 exe 的多个已在运行实例：暂停的实例复用常驻 Hook 恢复（日志为「自动启用代理」且无重复注入），未注入实例新注入 Hook；两者均成功经代理访问 |
+| `apply_rules_now_respects_auto_inject_switches` | 全局自动注入关闭时所有规则不生效；规则级 `auto_inject=false` 不自动应用；逐条/全部应用只处理开启的规则，已在线实例不重复注入 |
 | `profile_probe_works_for_socks5_and_http` | 「测试连接」探针走真实 SOCKS5/HTTP 握手；错误密码返回认证失败 |
 | `block_policy_blocks_when_proxy_offline_and_recovers_without_reinject` | 默认 `Block`：代理离线时连接失败、日志记录阻断且无直连回退；同端口重启代理并等待 5s 冷却后下一条连接自动恢复代理，不重新注入 |
 | `direct_policy_falls_back_then_returns_to_proxy_after_recovery` | `Direct`：代理离线时记录回退直连（冷却期内不重复告警）；代理恢复并过冷却后下一条连接自动回到代理并记录恢复 |
@@ -57,7 +60,7 @@ cargo test -p pproxy-testkit --test e2e -- --nocapture
 | `udp_block_policy_blocks_without_direct_fallback` | `Block` 下 UDP ASSOCIATE 失败时阻断 UDP（无直连、无回退日志） |
 | `udp_direct_policy_attempts_direct_fallback` | `Direct` 下 UDP 代理不可用时走直连回退路径（日志记录回退，无阻断） |
 
-说明：为让 Direct/Block 测试在不依赖外部网络、也不触发 Windows 防火墙弹窗的前提下观察直连回退，测试以本机非回环 LAN IPv4 的未监听端口作为直连目标（关闭 `bypass_lan`），通过 Hook 产生的日志区分“回退直连 / 已阻断 / 已阻断 UDP”；MockProxy 仅绑定 `127.0.0.1`。策略测试包含 5 秒冷却等待，全套测试耗时约 10–25 秒（并行执行取决于机器）。
+说明：为让 Direct/Block 测试在不依赖外部网络、也不触发 Windows 防火墙弹窗的前提下观察直连回退，测试以本机非回环 LAN IPv4 的未监听端口作为直连目标（关闭 `bypass_lan`），通过 Hook 产生的日志区分“回退直连 / 已阻断 / 已阻断 UDP”；MockProxy 仅绑定 `127.0.0.1`。策略测试包含 5 秒冷却等待，全套测试耗时约 10–25 秒（并行执行取决于机器）。规则应用类用例使用唯一的靶机拷贝名隔离并行测试，并通过模块基址、引擎日志与 MockProxy 收到的连接记录验证“未重复注入 / 重新启用 / 切换出口 / 开关生效”。
 
 ### 3. 界面视觉与交互验收
 

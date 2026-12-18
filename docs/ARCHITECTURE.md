@@ -87,7 +87,8 @@ pproxy_hook.dll
 - `Engine::shutdown`：停止 watcher、设置 `shutting_down`、关闭所有客户端管道并 join 会话线程；**不发送 `Disable`**，常驻 Hook 保留当前配置，供下次启动的 PProxy 重新连接。
 - `Engine::refresh_processes` 使用可复用 `ProcessCache`：每秒扫描只对新增 PID 调用 `OpenProcess` / `QueryFullProcessImageNameW` / `IsWow64Process2`，同名存活 PID 复用 path / arch；路径查询默认使用栈上 2 KiB 缓冲，超长路径才回退 64 KiB 堆缓冲。
 - `auto_inject_scan` 跳过所有已有 session 的 PID（包括 `Disabled`），因此不会反复注入，也不会自动恢复被手动暂停的进程。
-- 规则按**可执行文件名**保存，可在目标程序未运行时通过「规则」页预先创建；watcher 扫描到匹配进程启动（或规则保存时进程已在运行）即自动注入。规则只匹配该 exe 本身，**不继承子进程**；子进程需要代理时由用户单独添加规则。
+- 规则按**可执行文件名**保存，可在目标程序未运行时通过「规则」页预先创建；watcher 扫描到匹配进程启动即自动注入。规则只匹配该 exe 本身，**不继承子进程**；子进程需要代理时由用户单独添加规则。
+- 显式应用规则（`Engine::apply_rule_now` / `apply_rules_now`，由 UI 在保存规则、重新开启规则自动注入或打开全局自动注入时后台调用）：刷新进程快照后对匹配进程立即生效——无会话的注入、`Disabled`/`Failed` 的常驻 Hook 通过现有管道发送 `Init` 恢复（不重新注入）、在线但出口不同的会话发送 `Update` 并更新会话信息；返回 `matched/activated/updated/failed` 统计（受沙箱/权限限制失败会如实计入并在日志中记录）。`inject_lock` 串行化 watcher 与 UI 的注入/恢复操作，避免并发重复注入；watcher 扫描仍跳过包括 `Disabled` 在内的已有会话，因此手动暂停不会被后台自动恢复。
 
 ## 4. Hook 处理细节
 

@@ -18,7 +18,7 @@ use pproxy_core::{
     Config, Language, LogLevel, ProxyProfile, ProxyProtocol, Settings, ThemePreference,
 };
 use pproxy_injector::process::Arch;
-use pproxy_injector::{Engine, ProcessInfo, SessionInfo};
+use pproxy_injector::{Engine, ProcessInfo, RuleApplyOutcome, SessionInfo};
 
 use crate::i18n::{t, tf};
 use crate::process_view::{ProcessGroup, build_groups, group_key};
@@ -1113,6 +1113,9 @@ impl PProxyApp {
                     )),
                     cx,
                 );
+                if auto_flag && self.config.settings.auto_inject {
+                    self.activate_rule_async(process_name.to_string(), window, cx);
+                }
             }
             Err(err) => {
                 self.picker = None;
@@ -1251,6 +1254,9 @@ impl PProxyApp {
                     )),
                     cx,
                 );
+                if auto_inject && self.config.settings.auto_inject {
+                    self.activate_rule_async(normalized.clone(), window, cx);
+                }
                 cx.notify();
             }
             Err(err) => {
@@ -1268,6 +1274,7 @@ impl PProxyApp {
         cx: &mut Context<Self>,
         edit: impl FnOnce(&mut Settings),
     ) {
+        let old_auto_inject = self.config.settings.auto_inject;
         let mut settings = self.engine.config().settings;
         edit(&mut settings);
         let theme_changed = settings.theme != self.config.settings.theme;
@@ -1290,6 +1297,9 @@ impl PProxyApp {
                     if let Some(tray) = &self.tray {
                         tray.set_language(lang);
                     }
+                }
+                if !old_auto_inject && settings.auto_inject && !self.config.rules.is_empty() {
+                    self.activate_all_rules_async(window, cx);
                 }
             }
             Err(err) => {
@@ -1323,6 +1333,9 @@ impl PProxyApp {
         {
             Ok(()) => {
                 self.config = self.engine.config();
+                if next && self.config.settings.auto_inject {
+                    self.activate_rule_async(rule.process_name.clone(), window, cx);
+                }
             }
             Err(err) => {
                 let lang = self.lang();
@@ -1337,6 +1350,125 @@ impl PProxyApp {
             }
         }
         cx.notify();
+    }
+
+    /// Apply a saved rule to matching processes that are already running
+    /// (including re-enabling resident paused hooks) on a background task.
+    pub fn activate_rule_async(
+        &mut self,
+        process_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let engine = self.engine.clone();
+        let name_for_task = process_name.clone();
+        self.run_blocking(
+            window,
+            cx,
+            move || engine.apply_rule_now(&name_for_task),
+            move |app, outcome, window, cx| {
+                app.finish_rule_apply(outcome, Some(process_name.clone()), window, cx);
+            },
+        );
+    }
+
+    pub fn activate_all_rules_async(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let engine = self.engine.clone();
+        self.run_blocking(
+            window,
+            cx,
+            move || engine.apply_rules_now(),
+            |app, outcome, window, cx| {
+                app.finish_rule_apply(outcome, None, window, cx);
+            },
+        );
+    }
+
+    fn finish_rule_apply(
+        &mut self,
+        outcome: RuleApplyOutcome,
+        process_name: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.config = self.engine.config();
+        self.tick(cx);
+        if outcome.matched == 0 {
+            return;
+        }
+        let lang = self.lang();
+        let changed = outcome.activated + outcome.updated;
+        if changed > 0 {
+            let notification = if outcome.failed > 0 {
+                Notification::warning(tf(
+                    lang,
+                    || match &process_name {
+                        Some(name) => format!(
+                            "已为 {changed} 个运行中的 {name} 进程开启代理，另有 {} 个无法注入（可能受沙箱或权限限制）",
+                            outcome.failed
+                        ),
+                        None => format!(
+                            "已为 {changed} 个运行中的进程开启代理，另有 {} 个无法注入（可能受沙箱或权限限制）",
+                            outcome.failed
+                        ),
+                    },
+                    || match &process_name {
+                        Some(name) => format!(
+                            "Proxying {changed} running {name} process(es); {} could not be injected (sandbox or permissions)",
+                            outcome.failed
+                        ),
+                        None => format!(
+                            "Proxying {changed} running process(es); {} could not be injected (sandbox or permissions)",
+                            outcome.failed
+                        ),
+                    },
+                ))
+            } else {
+                Notification::success(tf(
+                    lang,
+                    || match &process_name {
+                        Some(name) => {
+                            format!("已为 {changed} 个运行中的 {name} 进程开启代理")
+                        }
+                        None => format!("已为 {changed} 个运行中的进程开启代理"),
+                    },
+                    || match &process_name {
+                        Some(name) => {
+                            format!("Proxying {changed} running {name} process(es)")
+                        }
+                        None => format!("Proxying {changed} running process(es)"),
+                    },
+                ))
+            };
+            window.push_notification(notification, cx);
+        } else if outcome.failed > 0 {
+            window.push_notification(
+                Notification::warning(tf(
+                    lang,
+                    || match &process_name {
+                        Some(name) => format!(
+                            "规则已保存，但 {} 个运行中的 {name} 进程无法注入（可能受沙箱或权限限制），详情见日志",
+                            outcome.failed
+                        ),
+                        None => format!(
+                            "规则已保存，但 {} 个运行中的进程无法注入（可能受沙箱或权限限制），详情见日志",
+                            outcome.failed
+                        ),
+                    },
+                    || match &process_name {
+                        Some(name) => format!(
+                            "Rule saved, but {} running {name} process(es) could not be injected (sandbox or permissions); see Logs",
+                            outcome.failed
+                        ),
+                        None => format!(
+                            "Rule saved, but {} running process(es) could not be injected (sandbox or permissions); see Logs",
+                            outcome.failed
+                        ),
+                    },
+                )),
+                cx,
+            );
+        }
     }
 
     pub fn remove_rule(&mut self, process_name: &str, window: &mut Window, cx: &mut Context<Self>) {

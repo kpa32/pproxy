@@ -97,6 +97,29 @@ impl SessionState {
     }
 }
 
+/// Summary of applying an auto-inject rule to processes that are already
+/// running (used right after a rule is created or auto-inject is enabled).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RuleApplyOutcome {
+    /// Running processes whose executable name matches the rule.
+    pub matched: usize,
+    /// Processes newly injected or re-enabled from a paused resident hook.
+    pub activated: usize,
+    /// Already-live sessions pointed at a different egress profile.
+    pub updated: usize,
+    /// Processes that could not be injected/updated (sandbox, permissions…).
+    pub failed: usize,
+}
+
+impl RuleApplyOutcome {
+    fn merge(&mut self, other: RuleApplyOutcome) {
+        self.matched += other.matched;
+        self.activated += other.activated;
+        self.updated += other.updated;
+        self.failed += other.failed;
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionInfo {
     pub pid: u32,
@@ -158,6 +181,9 @@ struct EngineInner {
     watcher_stop: AtomicBool,
     shutting_down: AtomicBool,
     auto_attempts: Mutex<HashMap<u32, (String, Instant)>>,
+    /// Serializes injection/attach attempts so the watcher and explicit UI
+    /// actions never inject the same process concurrently.
+    inject_lock: Mutex<()>,
 }
 
 /// Public handle for the running engine. Dropping it cleanly stops all
@@ -193,6 +219,7 @@ impl Engine {
             watcher_stop: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
             auto_attempts: Mutex::new(HashMap::new()),
+            inject_lock: Mutex::new(()),
             options,
         });
         if let Some(warning) = warning {
@@ -269,6 +296,33 @@ impl Engine {
 
     pub fn remove_rule(&self, process_name: &str) -> Result<(), EngineError> {
         self.inner.remove_rule(process_name)
+    }
+
+    /// Apply one auto-inject rule to matching processes that are already
+    /// running. This also re-enables matching resident hooks that were paused
+    /// (`Disabled`), so saving a rule for an already-running app works
+    /// immediately.
+    pub fn apply_rule_now(&self, process_name: &str) -> RuleApplyOutcome {
+        self.inner.apply_rule_now(process_name)
+    }
+
+    /// Apply every auto-inject rule to running processes.
+    pub fn apply_rules_now(&self) -> RuleApplyOutcome {
+        let rules: Vec<String> = self
+            .inner
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .rules
+            .iter()
+            .filter(|rule| rule.auto_inject)
+            .map(|rule| rule.process_name.clone())
+            .collect();
+        let mut outcome = RuleApplyOutcome::default();
+        for name in rules {
+            outcome.merge(self.inner.apply_rule_now(&name));
+        }
+        outcome
     }
 
     pub fn set_settings(&self, settings: Settings) -> Result<(), EngineError> {
@@ -880,6 +934,7 @@ impl EngineInner {
         profile_id: &str,
         auto: bool,
     ) -> Result<(), EngineError> {
+        let _inject_guard = self.inject_lock.lock().unwrap_or_else(|e| e.into_inner());
         let cfg = self
             .config
             .lock()
@@ -1408,14 +1463,142 @@ impl EngineInner {
                     continue;
                 }
                 if let Err(err) = self.inject_internal(proc_info.pid, &rule.profile_id, true) {
-                    self.auto_attempts
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(proc_info.pid, (rule.profile_id.clone(), Instant::now()));
+                    // A concurrent explicit action may have attached the
+                    // process between the snapshot above and this call.
+                    if !matches!(err, EngineError::AlreadyInjected(_)) {
+                        self.auto_attempts
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(proc_info.pid, (rule.profile_id.clone(), Instant::now()));
+                    }
                     let _ = err; // already logged by inject_internal
                 }
             }
         }
+    }
+
+    /// Apply an auto-inject rule to every matching process that is already
+    /// running. Unlike the background watcher this explicitly re-enables
+    /// matching resident hooks that are currently `Disabled`, so a newly
+    /// saved rule takes effect for apps that were started before PProxy.
+    fn apply_rule_now(self: &Arc<Self>, process_name: &str) -> RuleApplyOutcome {
+        let cfg = self
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(rule) = cfg.rule_for(process_name).cloned() else {
+            return RuleApplyOutcome::default();
+        };
+        if !cfg.settings.auto_inject || !rule.auto_inject {
+            return RuleApplyOutcome::default();
+        }
+        let Some(profile) = cfg.profile(&rule.profile_id).cloned() else {
+            return RuleApplyOutcome::default();
+        };
+        let hook_cfg = match build_hook_config(&profile, &cfg.settings) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                self.push_log_l10n(
+                    LogLevel::Warn,
+                    EventCategory::System,
+                    None,
+                    None,
+                    || format!("重建 hook 配置失败: {err}"),
+                    || format!("Failed to rebuild hook config: {err}"),
+                );
+                return RuleApplyOutcome::default();
+            }
+        };
+
+        let processes = self.refresh_processes_cache();
+        let current_pid = process::current_pid();
+        let matching: Vec<ProcessInfo> = processes
+            .into_iter()
+            .filter(|p| p.pid != current_pid && p.name.eq_ignore_ascii_case(&rule.process_name))
+            .collect();
+        let mut outcome = RuleApplyOutcome {
+            matched: matching.len(),
+            ..RuleApplyOutcome::default()
+        };
+        if matching.is_empty() {
+            return outcome;
+        }
+
+        for proc_info in matching {
+            let pid = proc_info.pid;
+            let existing = self
+                .sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&pid)
+                .cloned();
+            if let Some(session) = existing
+                && session.state().is_live()
+            {
+                let needs_update = {
+                    let info = session.info.lock().unwrap_or_else(|e| e.into_inner());
+                    info.profile_id != profile.id || info.profile_name != profile.name
+                };
+                if needs_update {
+                    let Some(pipe) = session.cmd_pipe() else {
+                        outcome.failed += 1;
+                        continue;
+                    };
+                    match pipe.write_message(&InjectorMessage::Update {
+                        config: hook_cfg.clone(),
+                    }) {
+                        Ok(()) => {
+                            let mut info = session.info.lock().unwrap_or_else(|e| e.into_inner());
+                            info.profile_id = profile.id.clone();
+                            info.profile_name = profile.name.clone();
+                            let process_name = info.process_name.clone();
+                            drop(info);
+                            outcome.updated += 1;
+                            let lang = self.language();
+                            self.push_log(
+                                LogLevel::Info,
+                                EventCategory::Lifecycle,
+                                Some(pid),
+                                Some(&process_name),
+                                match lang {
+                                    Language::ZhCn => format!(
+                                        "规则已应用，切换出口 → 「{}」 {}",
+                                        profile.name,
+                                        profile.host_port()
+                                    ),
+                                    Language::En => format!(
+                                        "Rule applied, switched egress → \"{}\" {}",
+                                        profile.name,
+                                        profile.host_port()
+                                    ),
+                                },
+                            );
+                        }
+                        Err(err) => {
+                            outcome.failed += 1;
+                            self.push_log_l10n(
+                                LogLevel::Warn,
+                                EventCategory::Lifecycle,
+                                Some(pid),
+                                Some(&proc_info.name),
+                                || format!("推送出口更新失败: {err}"),
+                                || format!("Failed to push egress update: {err}"),
+                            );
+                        }
+                    }
+                }
+                continue;
+            }
+
+            match self.inject_internal(pid, &rule.profile_id, true) {
+                Ok(()) => outcome.activated += 1,
+                // Raced with the watcher or another action; already active.
+                Err(EngineError::AlreadyInjected(_)) => {}
+                Err(_) => outcome.failed += 1,
+            }
+        }
+        outcome
     }
 
     fn in_backoff(&self, pid: u32, profile_id: &str) -> bool {
