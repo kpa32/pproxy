@@ -1,0 +1,1070 @@
+//! Root application view: state, background polling, actions and layout.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::TitleBar;
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::{Icon, h_flex, v_flex};
+use gpui_kit::prelude::*;
+use gpui_kit::*;
+use pproxy_core::{Config, LogLevel, ProxyProfile, ProxyProtocol, Settings, ThemePreference};
+use pproxy_injector::process::Arch;
+use pproxy_injector::{Engine, ProcessInfo, SessionInfo};
+
+use crate::theme::{Palette, apply_theme, brand, with_alpha};
+use crate::tray::TrayHandle;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum NavPage {
+    Processes,
+    Proxies,
+    Logs,
+    Settings,
+}
+
+impl NavPage {
+    pub const ALL: [NavPage; 4] = [
+        NavPage::Processes,
+        NavPage::Proxies,
+        NavPage::Logs,
+        NavPage::Settings,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Processes => "进程",
+            Self::Proxies => "出口",
+            Self::Logs => "日志",
+            Self::Settings => "设置",
+        }
+    }
+
+    pub fn icon(self) -> IconName {
+        match self {
+            Self::Processes => IconName::Cpu,
+            Self::Proxies => IconName::Globe,
+            Self::Logs => IconName::FileText,
+            Self::Settings => IconName::Settings,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub enum ProbeState {
+    Testing,
+    Ok { latency_ms: u64, probe: String },
+    Err(String),
+}
+
+pub struct ProfileForm {
+    pub editing_id: Option<String>,
+    pub name: Entity<InputState>,
+    pub host: Entity<InputState>,
+    pub port: Entity<InputState>,
+    pub username: Entity<InputState>,
+    pub password: Entity<InputState>,
+    pub protocol: ProxyProtocol,
+    pub error: Option<String>,
+}
+
+pub struct ProfilePicker {
+    pub process_name: String,
+}
+
+pub struct LogsState {
+    pub level: Option<LogLevel>,
+    pub entries: Vec<pproxy_injector::LogEntry>,
+    pub last_id: u64,
+    pub paused: bool,
+}
+
+impl LogsState {
+    pub fn visible(&self) -> impl Iterator<Item = &pproxy_injector::LogEntry> {
+        self.entries
+            .iter()
+            .rev()
+            .filter(move |entry| self.level.map(|l| l == entry.level).unwrap_or(true))
+    }
+}
+
+pub struct PProxyApp {
+    pub engine: Arc<Engine>,
+    pub nav: NavPage,
+    pub config: Config,
+    pub processes: Vec<ProcessInfo>,
+    pub sessions: Vec<SessionInfo>,
+    pub injecting: HashSet<u32>,
+    pub process_search: Entity<InputState>,
+    pub filter_proxied: bool,
+    pub logs: LogsState,
+    pub probe_states: HashMap<String, ProbeState>,
+    pub profile_form: Option<ProfileForm>,
+    pub pending_delete: Option<String>,
+    pub picker: Option<ProfilePicker>,
+    pub tray: Option<Arc<TrayHandle>>,
+    pub icon_cache: HashMap<String, Arc<Image>>,
+    pub icon_pending: HashSet<String>,
+    pub icon_failed: HashSet<String>,
+    pub _subscriptions: Vec<Subscription>,
+}
+
+impl PProxyApp {
+    pub fn new(engine: Arc<Engine>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let config = engine.config();
+        apply_theme(config.settings.theme, Some(window), cx);
+        let _ = engine.refresh_processes();
+        let processes = engine.processes();
+        let sessions = engine.sessions();
+        let initial = engine.logs_since(0);
+        let last_id = initial.last().map(|e| e.id).unwrap_or(0);
+        let entries: Vec<_> = initial.into_iter().rev().take(500).rev().collect();
+
+        let process_search =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索进程名、PID 或路径"));
+        let mut subscriptions = Vec::new();
+        subscriptions.push(cx.subscribe(
+            &process_search,
+            |_this, _input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        ));
+        subscriptions.push(cx.observe_window_appearance(window, |this, window, cx| {
+            if this.config.settings.theme == ThemePreference::System {
+                apply_theme(ThemePreference::System, Some(window), cx);
+                cx.notify();
+            }
+        }));
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(350))
+                    .await;
+                if this.update(cx, |app, cx| app.tick(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        // System tray: closing the window hides it to the tray; the tray menu
+        // can restore or quit the application.
+        let tray = TrayHandle::start();
+        if let Some(tray_handle) = &tray {
+            let tray_for_close = tray_handle.clone();
+            window.on_window_should_close(cx, move |_window, _cx| {
+                if tray_for_close.hide_main_window() {
+                    tray_for_close.notify_background_once();
+                    false
+                } else {
+                    true
+                }
+            });
+            let show_flag = tray_handle.show_flag();
+            let quit_flag = tray_handle.quit_flag();
+            let keepalive = tray_handle.clone();
+            cx.spawn_in(window, async move |this, cx| {
+                let _keepalive = keepalive;
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(120))
+                        .await;
+                    if quit_flag.swap(false, Ordering::SeqCst) {
+                        let _ = this.update_in(cx, |app, window, cx| app.quit_app(window, cx));
+                        break;
+                    }
+                    if show_flag.swap(false, Ordering::SeqCst) {
+                        let _ = this.update_in(cx, |_app, window, _cx| {
+                            window.activate_window();
+                        });
+                    }
+                }
+            })
+            .detach();
+        }
+
+        let mut app = Self {
+            engine,
+            nav: NavPage::Processes,
+            config,
+            processes,
+            sessions,
+            injecting: HashSet::new(),
+            process_search,
+            filter_proxied: false,
+            logs: LogsState {
+                level: None,
+                entries,
+                last_id,
+                paused: false,
+            },
+            probe_states: HashMap::new(),
+            profile_form: None,
+            pending_delete: None,
+            picker: None,
+            tray,
+            icon_cache: HashMap::new(),
+            icon_pending: HashSet::new(),
+            icon_failed: HashSet::new(),
+            _subscriptions: subscriptions,
+        };
+        app.queue_icons(cx);
+        app
+    }
+
+    /// Extract process icons on the background executor in small batches and
+    /// cache them by executable path (each unique path is extracted once).
+    fn queue_icons(&mut self, cx: &mut Context<Self>) {
+        const BATCH: usize = 64;
+        let mut batch: Vec<(String, String)> = Vec::new();
+        for proc_info in &self.processes {
+            if batch.len() >= BATCH {
+                break;
+            }
+            let Some(path) = proc_info.path.as_deref() else {
+                continue;
+            };
+            let key = path.to_ascii_lowercase();
+            if self.icon_cache.contains_key(&key)
+                || self.icon_pending.contains(&key)
+                || self.icon_failed.contains(&key)
+            {
+                continue;
+            }
+            self.icon_pending.insert(key.clone());
+            batch.push((key, path.to_string()));
+        }
+        if batch.is_empty() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let (ok, failed) = cx
+                .background_spawn(async move {
+                    let mut ok = Vec::new();
+                    let mut failed = Vec::new();
+                    for (key, path) in batch {
+                        match crate::icons::extract_icon_png(&path) {
+                            Some(bytes) => ok.push((key, bytes)),
+                            None => failed.push(key),
+                        }
+                    }
+                    (ok, failed)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                for (key, bytes) in ok {
+                    app.icon_pending.remove(&key);
+                    app.icon_cache
+                        .insert(key, Arc::new(Image::from_bytes(ImageFormat::Png, bytes)));
+                }
+                for key in failed {
+                    app.icon_pending.remove(&key);
+                    app.icon_failed.insert(key);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Shut the engine and tray down, then quit the application.
+    pub fn quit_app(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.engine.shutdown();
+        if let Some(tray) = self.tray.take() {
+            tray.shutdown();
+        }
+        cx.quit();
+    }
+
+    pub fn tick(&mut self, cx: &mut Context<Self>) {
+        let mut changed = false;
+        let processes = self.engine.processes();
+        if processes != self.processes {
+            self.processes = processes;
+            changed = true;
+        }
+        let sessions = self.engine.sessions();
+        if sessions != self.sessions {
+            self.sessions = sessions;
+            changed = true;
+        }
+        let config = self.engine.config();
+        if config != self.config {
+            self.config = config;
+            changed = true;
+        }
+        if !self.logs.paused {
+            let fresh = self.engine.logs_since(self.logs.last_id);
+            if !fresh.is_empty() {
+                for entry in fresh {
+                    self.logs.last_id = entry.id;
+                    self.logs.entries.push(entry);
+                }
+                let len = self.logs.entries.len();
+                if len > 500 {
+                    self.logs.entries.drain(..len - 500);
+                }
+                changed = true;
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+        self.queue_icons(cx);
+    }
+
+    pub fn session_for(&self, pid: u32) -> Option<&SessionInfo> {
+        self.sessions.iter().find(|s| s.pid == pid)
+    }
+
+    pub fn resolve_profile_for(&self, process_name: &str) -> Option<ProxyProfile> {
+        self.config
+            .rule_for_profile(process_name)
+            .cloned()
+            .or_else(|| self.config.default_profile().cloned())
+    }
+
+    /// Run a blocking task on the background executor, then deliver its result
+    /// back on the UI thread with a window available.
+    pub fn run_blocking<T, F, D>(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        task: F,
+        on_done: D,
+    ) where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+        D: FnOnce(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
+    {
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx.background_spawn(async move { task() }).await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                on_done(app, result, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    pub fn inject_process(
+        &mut self,
+        pid: u32,
+        process_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.injecting.contains(&pid) {
+            return;
+        }
+        let Some(profile) = self.resolve_profile_for(&process_name) else {
+            window.push_notification(
+                Notification::warning("还没有可用的出口，请在「出口」页添加一个代理配置"),
+                cx,
+            );
+            self.nav = NavPage::Proxies;
+            cx.notify();
+            return;
+        };
+        self.injecting.insert(pid);
+        cx.notify();
+        let engine = self.engine.clone();
+        let profile_id = profile.id.clone();
+        let profile_name = profile.name.clone();
+        self.run_blocking(
+            window,
+            cx,
+            move || engine.inject_process(pid, &profile_id),
+            move |app, result, window, cx| {
+                app.injecting.remove(&pid);
+                match result {
+                    Ok(()) => window.push_notification(
+                        Notification::success(format!(
+                            "{process_name} 已接入出口「{profile_name}」"
+                        )),
+                        cx,
+                    ),
+                    Err(err) => window
+                        .push_notification(Notification::error(format!("注入失败: {err}")), cx),
+                }
+                app.tick(cx);
+            },
+        );
+    }
+
+    pub fn stop_process(
+        &mut self,
+        pid: u32,
+        process_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.injecting.contains(&pid) {
+            return;
+        }
+        self.injecting.insert(pid);
+        cx.notify();
+        let engine = self.engine.clone();
+        self.run_blocking(
+            window,
+            cx,
+            move || engine.stop_process(pid),
+            move |app, result, window, cx| {
+                app.injecting.remove(&pid);
+                match result {
+                    Ok(()) => window.push_notification(
+                        Notification::success(format!("已停止代理 {process_name}")),
+                        cx,
+                    ),
+                    Err(err) => window
+                        .push_notification(Notification::error(format!("停止失败: {err}")), cx),
+                }
+                app.tick(cx);
+            },
+        );
+    }
+
+    pub fn refresh_processes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let engine = self.engine.clone();
+        self.run_blocking(
+            window,
+            cx,
+            move || {
+                engine.refresh_processes();
+            },
+            |app, _, _window, cx| {
+                app.tick(cx);
+            },
+        );
+    }
+
+    pub fn open_profile_form(
+        &mut self,
+        editing: Option<ProxyProfile>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (editing_id, name_v, host_v, port_v, user_v, pass_v, protocol) = match editing {
+            Some(p) => (
+                Some(p.id),
+                p.name,
+                p.host,
+                p.port.to_string(),
+                p.username,
+                p.password,
+                p.protocol,
+            ),
+            None => (
+                None,
+                String::new(),
+                String::new(),
+                "7890".to_string(),
+                String::new(),
+                String::new(),
+                ProxyProtocol::Socks5,
+            ),
+        };
+        let mk = |window: &mut Window,
+                  cx: &mut Context<Self>,
+                  placeholder: &'static str,
+                  value: String| {
+            let placeholder = placeholder.to_string();
+            cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(placeholder)
+                    .default_value(value)
+            })
+        };
+        let name = mk(window, cx, "例如：本地 Clash", name_v);
+        let host = mk(window, cx, "127.0.0.1 或 proxy.example.com", host_v);
+        let port = mk(window, cx, "7890", port_v);
+        let username = mk(window, cx, "可选", user_v);
+        let password = mk(window, cx, "可选", pass_v);
+        self.profile_form = Some(ProfileForm {
+            editing_id,
+            name,
+            host,
+            port,
+            username,
+            password,
+            protocol,
+            error: None,
+        });
+        cx.notify();
+    }
+
+    pub fn save_profile_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(form) = self.profile_form.as_ref() else {
+            return;
+        };
+        let name = form.name.read(cx).value().to_string().trim().to_string();
+        let host = form.host.read(cx).value().to_string().trim().to_string();
+        let port_text = form.port.read(cx).value().to_string();
+        let username = form.username.read(cx).value().to_string();
+        let password = form.password.read(cx).value().to_string();
+        let protocol = form.protocol;
+        let editing_id = form.editing_id.clone();
+
+        let port: u16 = match port_text.trim().parse::<u16>() {
+            Ok(p) if p > 0 => p,
+            _ => {
+                if let Some(form) = self.profile_form.as_mut() {
+                    form.error = Some("端口必须是 1-65535 之间的数字".into());
+                }
+                cx.notify();
+                return;
+            }
+        };
+
+        let profile = match &editing_id {
+            Some(id) => ProxyProfile {
+                id: id.clone(),
+                name,
+                protocol,
+                host,
+                port,
+                username,
+                password,
+            },
+            None => ProxyProfile::new(name, protocol, host, port, username, password),
+        };
+        let result = match &editing_id {
+            Some(_) => self.engine.update_profile(profile.clone()),
+            None => self.engine.add_profile(profile.clone()).map(|_| ()),
+        };
+        match result {
+            Ok(()) => {
+                let verb = if editing_id.is_some() {
+                    "已更新"
+                } else {
+                    "已添加"
+                };
+                self.profile_form = None;
+                self.config = self.engine.config();
+                window.push_notification(
+                    Notification::success(format!("{verb}出口「{}」", profile.name)),
+                    cx,
+                );
+                cx.notify();
+            }
+            Err(err) => {
+                if let Some(form) = self.profile_form.as_mut() {
+                    form.error = Some(err.to_string());
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn close_profile_form(&mut self, cx: &mut Context<Self>) {
+        self.profile_form = None;
+        cx.notify();
+    }
+
+    pub fn test_profile(
+        &mut self,
+        profile: ProxyProfile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let profile_id = profile.id.clone();
+        self.probe_states
+            .insert(profile_id.clone(), ProbeState::Testing);
+        cx.notify();
+        let engine = self.engine.clone();
+        self.run_blocking(
+            window,
+            cx,
+            move || engine.test_profile(&profile),
+            move |app, result, window, cx| {
+                match result {
+                    Ok(outcome) => {
+                        let latency = outcome.latency_ms;
+                        let probe = outcome.probe.clone();
+                        app.probe_states.insert(
+                            profile_id.clone(),
+                            ProbeState::Ok {
+                                latency_ms: latency,
+                                probe: probe.clone(),
+                            },
+                        );
+                        window.push_notification(
+                            Notification::success(format!(
+                                "连接成功 · {latency} ms · 经由 {probe}"
+                            )),
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        let message = err.to_string();
+                        app.probe_states
+                            .insert(profile_id.clone(), ProbeState::Err(message.clone()));
+                        window.push_notification(
+                            Notification::error(format!("连接测试失败: {message}")),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    pub fn set_default_profile(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match self.engine.set_default_profile(id) {
+            Ok(()) => {
+                self.config = self.engine.config();
+                let name = self
+                    .config
+                    .profile(id)
+                    .map(|p| p.name.clone())
+                    .unwrap_or_default();
+                window.push_notification(
+                    Notification::success(format!("已将「{name}」设为默认出口")),
+                    cx,
+                );
+            }
+            Err(err) => window
+                .push_notification(Notification::error(format!("设置默认出口失败: {err}")), cx),
+        }
+        cx.notify();
+    }
+
+    pub fn delete_profile(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_delete = None;
+        let engine = self.engine.clone();
+        let id_for_task = id.clone();
+        self.run_blocking(
+            window,
+            cx,
+            move || engine.remove_profile(&id_for_task),
+            move |app, result, window, cx| {
+                app.probe_states.remove(&id);
+                match result {
+                    Ok(()) => window.push_notification(Notification::success("出口已删除"), cx),
+                    Err(err) => window
+                        .push_notification(Notification::error(format!("删除失败: {err}")), cx),
+                }
+                app.config = app.engine.config();
+                app.tick(cx);
+            },
+        );
+    }
+
+    pub fn bind_rule(
+        &mut self,
+        process_name: &str,
+        profile_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let auto_flag = self
+            .config
+            .rule_for(process_name)
+            .map(|r| r.auto_inject)
+            .unwrap_or(self.config.settings.auto_inject);
+        let profile_name = self
+            .config
+            .profile(profile_id)
+            .map(|p| p.name.clone())
+            .unwrap_or_default();
+        match self.engine.upsert_rule(process_name, profile_id, auto_flag) {
+            Ok(()) => {
+                self.config = self.engine.config();
+                self.picker = None;
+                window.push_notification(
+                    Notification::success(format!(
+                        "已为 {process_name} 绑定出口「{profile_name}」"
+                    )),
+                    cx,
+                );
+            }
+            Err(err) => {
+                self.picker = None;
+                window.push_notification(Notification::error(format!("绑定失败: {err}")), cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn unbind_rule(&mut self, process_name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.picker = None;
+        match self.engine.remove_rule(process_name) {
+            Ok(()) => {
+                self.config = self.engine.config();
+                window.push_notification(
+                    Notification::info(format!("已解除 {process_name} 的出口绑定")),
+                    cx,
+                );
+            }
+            Err(err) => {
+                window.push_notification(Notification::error(format!("解除绑定失败: {err}")), cx)
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn update_settings(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        edit: impl FnOnce(&mut Settings),
+    ) {
+        let mut settings = self.engine.config().settings;
+        edit(&mut settings);
+        let theme_changed = settings.theme != self.config.settings.theme;
+        match self.engine.set_settings(settings.clone()) {
+            Ok(()) => {
+                self.config = self.engine.config();
+                if theme_changed {
+                    apply_theme(settings.theme, Some(window), cx);
+                }
+            }
+            Err(err) => {
+                window.push_notification(Notification::error(format!("保存设置失败: {err}")), cx)
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_rule_auto(
+        &mut self,
+        process_name: &str,
+        next: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(rule) = self.config.rule_for(process_name).cloned() else {
+            return;
+        };
+        match self
+            .engine
+            .upsert_rule(&rule.process_name, &rule.profile_id, next)
+        {
+            Ok(()) => {
+                self.config = self.engine.config();
+            }
+            Err(err) => {
+                window.push_notification(Notification::error(format!("更新规则失败: {err}")), cx)
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn remove_rule(&mut self, process_name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match self.engine.remove_rule(process_name) {
+            Ok(()) => {
+                self.config = self.engine.config();
+            }
+            Err(err) => {
+                window.push_notification(Notification::error(format!("删除规则失败: {err}")), cx)
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn clear_logs(&mut self, cx: &mut Context<Self>) {
+        self.engine.clear_logs();
+        self.logs.entries.clear();
+        cx.notify();
+    }
+
+    pub fn navigate(&mut self, page: NavPage, cx: &mut Context<Self>) {
+        self.nav = page;
+        cx.notify();
+    }
+
+    fn render_sidebar(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let live_sessions = self.sessions.iter().filter(|s| s.state.is_live()).count();
+        let default_profile = self.config.default_profile().map(|p| p.name.clone());
+
+        let mut nav_items = Vec::new();
+        for (index, page) in NavPage::ALL.into_iter().enumerate() {
+            let active = self.nav == page;
+            let icon_color = if active { brand() } else { p.muted_fg };
+            let text_color = if active { brand() } else { p.sidebar_fg };
+            let mut item = h_flex()
+                .id(ElementId::Name(format!("nav-{index}").into()))
+                .w_full()
+                .items_center()
+                .gap(px(10.))
+                .px(px(10.))
+                .py(px(8.))
+                .rounded(px(9.))
+                .cursor_pointer()
+                .text_sm()
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(text_color)
+                .when(active, |el| el.bg(p.brand_soft()))
+                .when(!active, |el| {
+                    el.hover(|style| style.bg(with_alpha(p.accent, 0.8)))
+                })
+                .on_click(cx.listener(move |this, _, _window, cx| {
+                    this.navigate(page, cx);
+                }))
+                .child(
+                    Icon::new(page.icon())
+                        .with_size(px(16.))
+                        .text_color(icon_color),
+                )
+                .child(page.label());
+            if active {
+                item = item.child(
+                    div()
+                        .ml_auto()
+                        .w(px(5.))
+                        .h(px(5.))
+                        .rounded(px(999.))
+                        .bg(brand()),
+                );
+            }
+            nav_items.push(item);
+        }
+
+        let status_color = if live_sessions > 0 {
+            p.success
+        } else {
+            p.muted_fg
+        };
+
+        v_flex()
+            .w(px(224.))
+            .h_full()
+            .flex_none()
+            .bg(p.sidebar)
+            .border_r_1()
+            .border_color(p.sidebar_border)
+            .px(px(14.))
+            .py(px(18.))
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .px(px(6.))
+                    .child(
+                        div()
+                            .size(px(34.))
+                            .rounded(px(10.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(brand())
+                            .child(
+                                Icon::new(IconName::Network)
+                                    .with_size(px(18.))
+                                    .text_color(hsla(0., 0., 1., 1.)),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .gap(px(1.))
+                            .child(
+                                div()
+                                    .text_size(px(16.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(p.sidebar_fg)
+                                    .child("PProxy"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(p.muted_fg)
+                                    .child("按进程代理"),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .mt(px(22.))
+                    .mb(px(6.))
+                    .px(px(10.))
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.muted_fg)
+                    .child("导航"),
+            )
+            .child(v_flex().gap(px(3.)).children(nav_items))
+            .child(
+                v_flex()
+                    .mt_auto()
+                    .gap(px(8.))
+                    .p(px(12.))
+                    .rounded(px(12.))
+                    .bg(p.muted)
+                    .border_1()
+                    .border_color(p.border)
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .size(px(7.))
+                                    .rounded(px(999.))
+                                    .bg(status_color)
+                                    .flex_none(),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.fg)
+                                    .child(if live_sessions > 0 {
+                                        "代理运行中"
+                                    } else {
+                                        "待命中"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .ml_auto()
+                                    .text_size(px(11.))
+                                    .text_color(p.muted_fg)
+                                    .child(format!("{live_sessions} 个进程")),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_size(px(11.))
+                            .text_color(p.muted_fg)
+                            .child(
+                                Icon::new(IconName::Globe)
+                                    .with_size(px(12.))
+                                    .text_color(p.muted_fg),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .truncate()
+                                    .child(default_profile.unwrap_or_else(|| "未配置出口".into())),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_page(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        match self.nav {
+            NavPage::Processes => self.render_processes(p, cx).into_any_element(),
+            NavPage::Proxies => self.render_proxies(p, cx).into_any_element(),
+            NavPage::Logs => self.render_logs(p, cx).into_any_element(),
+            NavPage::Settings => self.render_settings(p, cx).into_any_element(),
+        }
+    }
+}
+
+impl Render for PProxyApp {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = Palette::new(cx);
+        let live_sessions = self.sessions.iter().filter(|s| s.state.is_live()).count();
+        let status_color = if live_sessions > 0 {
+            p.success
+        } else {
+            p.muted_fg
+        };
+        let status_text = if live_sessions > 0 {
+            format!("{live_sessions} 个进程代理中")
+        } else {
+            "待命中".to_string()
+        };
+        let title_bar = TitleBar::new()
+            .bg(p.bg)
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .size(px(18.))
+                            .rounded(px(5.))
+                            .bg(brand())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                Icon::new(IconName::Network)
+                                    .with_size(px(12.))
+                                    .text_color(hsla(0., 0., 1., 1.)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.fg)
+                            .child("PProxy"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(p.muted_fg)
+                            .child("按进程代理"),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(div().size(px(6.)).rounded(px(999.)).bg(status_color))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(p.muted_fg)
+                            .child(status_text),
+                    ),
+            );
+
+        let page = self.render_page(&p, cx);
+        let mut root = v_flex()
+            .relative()
+            .size_full()
+            .bg(p.bg)
+            .text_color(p.fg)
+            .child(title_bar)
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(self.render_sidebar(&p, cx))
+                    .child(div().flex_1().min_w_0().h_full().child(page)),
+            );
+        if self.profile_form.is_some() {
+            root = root.child(self.render_profile_form_modal(&p, cx));
+        }
+        if self.pending_delete.is_some() {
+            root = root.child(self.render_delete_modal(&p, cx));
+        }
+        if self.picker.is_some() {
+            root = root.child(self.render_picker_modal(&p, cx));
+        }
+        root
+    }
+}
+
+impl Drop for PProxyApp {
+    fn drop(&mut self) {
+        self.engine.shutdown();
+        if let Some(tray) = self.tray.take() {
+            tray.shutdown();
+        }
+    }
+}
+
+/// Used by the settings page to show whether the hook DLL is available.
+pub fn hook_dll_available(arch: Arch) -> bool {
+    pproxy_injector::hook_dll::hook_dll_path(arch).is_ok()
+}

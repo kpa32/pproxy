@@ -1,0 +1,203 @@
+//! Live log page fed by hook events, lifecycle messages and errors.
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::button::Button;
+use gpui_kit::component::{Icon, h_flex, v_flex};
+use gpui_kit::prelude::*;
+use gpui_kit::*;
+use pproxy_core::LogLevel;
+
+use crate::app::PProxyApp;
+use crate::theme::Palette;
+use crate::ui;
+
+impl PProxyApp {
+    pub fn render_logs(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let level_filters: [(Option<LogLevel>, &str); 4] = [
+            (None, "全部"),
+            (Some(LogLevel::Info), "信息"),
+            (Some(LogLevel::Warn), "警告"),
+            (Some(LogLevel::Error), "错误"),
+        ];
+        let mut filter_buttons = Vec::new();
+        for (index, (level, label)) in level_filters.into_iter().enumerate() {
+            let selected = self.logs.level == level;
+            let button = ui::segment_button(
+                ElementId::Name(format!("log-filter-{index}").into()),
+                label,
+                selected,
+                p,
+            )
+            .on_click(cx.listener(move |this, _, _window, cx| {
+                this.logs.level = level;
+                cx.notify();
+            }));
+            filter_buttons.push(button);
+        }
+
+        let pause_label = if self.logs.paused { "继续" } else { "暂停" };
+        let pause_icon = if self.logs.paused {
+            IconName::Play
+        } else {
+            IconName::Pause
+        };
+        let pause_btn = Button::new("log-pause")
+            .outline()
+            .small()
+            .label(pause_label)
+            .icon(Icon::new(pause_icon))
+            .on_click(cx.listener(|this, _, _window, cx| {
+                this.logs.paused = !this.logs.paused;
+                cx.notify();
+            }));
+        let clear_btn = Button::new("log-clear")
+            .outline()
+            .small()
+            .label("清空")
+            .on_click(cx.listener(|this, _, _window, cx| this.clear_logs(cx)));
+
+        let actions = h_flex()
+            .items_center()
+            .gap(px(6.))
+            .children(filter_buttons)
+            .child(div().w(px(4.)))
+            .child(pause_btn)
+            .child(clear_btn);
+
+        let header = ui::page_header(
+            "运行日志",
+            "注入、连接、DNS 与 UDP 代理事件（最新在上）",
+            actions,
+            p,
+        );
+
+        let total = self.logs.entries.len();
+        let visible: Vec<pproxy_injector::LogEntry> =
+            self.logs.visible().take(300).cloned().collect();
+        let shown = visible.len();
+        let rows: Vec<AnyElement> = visible
+            .iter()
+            .map(|entry| Self::log_row(entry, p).into_any_element())
+            .collect();
+
+        let list: AnyElement = if rows.is_empty() {
+            v_flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .gap(px(8.))
+                .py(px(48.))
+                .child(
+                    Icon::new(IconName::FileText)
+                        .with_size(px(26.))
+                        .text_color(p.muted_fg),
+                )
+                .child(div().text_sm().text_color(p.muted_fg).child(if total == 0 {
+                    "暂无日志"
+                } else {
+                    "当前筛选条件下没有日志"
+                }))
+                .into_any_element()
+        } else {
+            v_flex().gap(px(1.)).children(rows).into_any_element()
+        };
+
+        v_flex()
+            .size_full()
+            .p(px(24.))
+            .gap(px(16.))
+            .child(header)
+            .child(
+                ui::card(p)
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id("log-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .p(px(8.))
+                            .child(list),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .border_t_1()
+                            .border_color(p.border)
+                            .px(px(16.))
+                            .py(px(8.))
+                            .text_size(px(11.))
+                            .text_color(p.muted_fg)
+                            .child(format!("显示 {shown} 条 · 共 {total} 条")),
+                    ),
+            )
+    }
+
+    fn log_row(entry: &pproxy_injector::LogEntry, p: &Palette) -> impl IntoElement {
+        let time = chrono::DateTime::from_timestamp_millis(entry.timestamp_ms as i64)
+            .map(|dt| {
+                dt.with_timezone(&chrono::Local)
+                    .format("%H:%M:%S")
+                    .to_string()
+            })
+            .unwrap_or_else(|| "--:--:--".into());
+        let (label, color) = match entry.level {
+            LogLevel::Info => ("信息", p.info),
+            LogLevel::Warn => ("警告", p.warning),
+            LogLevel::Error => ("错误", p.danger),
+        };
+        h_flex()
+            .items_start()
+            .gap(px(8.))
+            .px(px(8.))
+            .py(px(5.))
+            .rounded(px(8.))
+            .hover(|style| style.bg(p.list_hover))
+            .child(
+                div()
+                    .w(px(56.))
+                    .flex_none()
+                    .font_family(p.mono_font.clone())
+                    .text_size(px(11.))
+                    .text_color(p.muted_fg)
+                    .child(time),
+            )
+            .child(
+                div()
+                    .w(px(30.))
+                    .flex_none()
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(color)
+                    .child(label),
+            )
+            .when_some(entry.process_name.clone(), |el, name| {
+                el.child(
+                    div()
+                        .flex_none()
+                        .max_w(px(150.))
+                        .truncate()
+                        .px(px(6.))
+                        .py(px(1.))
+                        .rounded(px(5.))
+                        .bg(p.muted)
+                        .text_size(px(10.5))
+                        .text_color(p.muted_fg)
+                        .child(name),
+                )
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(12.))
+                    .text_color(p.fg)
+                    .child(entry.message.clone()),
+            )
+    }
+}

@@ -1,0 +1,17 @@
+[package]
+name = "pproxy-testkit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "pproxy-test-target"
+path = "src/bin/test_target.rs"
+
+[dependencies]
+base64.workspace = true
+pproxy-core = { path = "../pproxy-core" }
+
+[dev-dependencies]
+pproxy-injector = { path = "../pproxy-injector" }
