@@ -644,6 +644,33 @@ impl PProxyApp {
             }
         };
 
+        let validation_error = if name.is_empty() {
+            Some(t(lang, "出口名称不能为空", "Proxy name cannot be empty"))
+        } else if host.is_empty() {
+            Some(t(lang, "代理主机不能为空", "Proxy host cannot be empty"))
+        } else if host.chars().any(char::is_whitespace) {
+            Some(t(
+                lang,
+                "代理主机不能包含空白字符",
+                "Proxy host cannot contain whitespace",
+            ))
+        } else if username.len() > 255 || password.len() > 255 {
+            Some(t(
+                lang,
+                "用户名/密码长度不能超过 255 字节",
+                "Username/password must not exceed 255 bytes",
+            ))
+        } else {
+            None
+        };
+        if let Some(message) = validation_error {
+            if let Some(form) = self.profile_form.as_mut() {
+                form.error = Some(message.to_string());
+            }
+            cx.notify();
+            return;
+        }
+
         let profile = match &editing_id {
             Some(id) => ProxyProfile {
                 id: id.clone(),
