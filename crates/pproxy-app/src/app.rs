@@ -21,20 +21,23 @@ use pproxy_injector::process::Arch;
 use pproxy_injector::{Engine, ProcessInfo, SessionInfo};
 
 use crate::i18n::{t, tf};
+use crate::process_view::{ProcessGroup, build_groups, group_key};
 use crate::theme::{Palette, apply_theme, with_alpha};
 use crate::tray::TrayHandle;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum NavPage {
     Processes,
+    Rules,
     Proxies,
     Logs,
     Settings,
 }
 
 impl NavPage {
-    pub const ALL: [NavPage; 4] = [
+    pub const ALL: [NavPage; 5] = [
         NavPage::Processes,
+        NavPage::Rules,
         NavPage::Proxies,
         NavPage::Logs,
         NavPage::Settings,
@@ -43,6 +46,7 @@ impl NavPage {
     pub fn label(self, lang: Language) -> &'static str {
         match self {
             Self::Processes => t(lang, "进程", "Processes"),
+            Self::Rules => t(lang, "规则", "Rules"),
             Self::Proxies => t(lang, "出口", "Proxies"),
             Self::Logs => t(lang, "日志", "Logs"),
             Self::Settings => t(lang, "设置", "Settings"),
@@ -52,6 +56,7 @@ impl NavPage {
     pub fn icon(self) -> IconName {
         match self {
             Self::Processes => IconName::Cpu,
+            Self::Rules => IconName::ListChecks,
             Self::Proxies => IconName::Globe,
             Self::Logs => IconName::FileText,
             Self::Settings => IconName::Settings,
@@ -81,6 +86,15 @@ pub struct ProfilePicker {
     pub process_name: String,
 }
 
+/// Add-rule modal state. Rules can be created for executables that are not
+/// currently running and are matched by executable name when they launch.
+pub struct RuleForm {
+    pub process_name: Entity<InputState>,
+    pub profile_id: Option<String>,
+    pub auto_inject: bool,
+    pub error: Option<String>,
+}
+
 pub struct LogsState {
     pub level: Option<LogLevel>,
     pub entries: Vec<pproxy_injector::LogEntry>,
@@ -102,11 +116,13 @@ pub struct PProxyApp {
     pub nav: NavPage,
     pub config: Config,
     pub processes: Vec<ProcessInfo>,
-    /// Cached result of filtering `processes` by search text / proxied-only
-    /// toggle, rebuilt lazily when its inputs change.
-    pub filtered_processes: Vec<ProcessInfo>,
+    /// Cached result of filtering/grouping `processes` by search text and the
+    /// proxied-only toggle, rebuilt lazily when its inputs change.
+    pub filtered_groups: Vec<ProcessGroup>,
     pub process_view_dirty: bool,
     pub process_scroll: UniformListScrollHandle,
+    /// Executable-name key of the group whose instance list is open.
+    pub process_group_modal: Option<String>,
     pub sessions: Vec<SessionInfo>,
     pub injecting: HashSet<u32>,
     pub process_search: Entity<InputState>,
@@ -114,6 +130,7 @@ pub struct PProxyApp {
     pub logs: LogsState,
     pub probe_states: HashMap<String, ProbeState>,
     pub profile_form: Option<ProfileForm>,
+    pub rule_form: Option<RuleForm>,
     pub pending_delete: Option<String>,
     pub picker: Option<ProfilePicker>,
     pub tray: Option<Arc<TrayHandle>>,
@@ -223,9 +240,10 @@ impl PProxyApp {
             nav: NavPage::Processes,
             config,
             processes,
-            filtered_processes: Vec::new(),
+            filtered_groups: Vec::new(),
             process_view_dirty: true,
             process_scroll: UniformListScrollHandle::new(),
+            process_group_modal: None,
             sessions,
             injecting: HashSet::new(),
             process_search,
@@ -238,6 +256,7 @@ impl PProxyApp {
             },
             probe_states: HashMap::new(),
             profile_form: None,
+            rule_form: None,
             pending_delete: None,
             picker: None,
             tray,
@@ -324,6 +343,14 @@ impl PProxyApp {
             self.processes = processes;
             self.process_view_dirty = true;
             changed = true;
+            if let Some(key) = self.process_group_modal.as_deref()
+                && !self
+                    .processes
+                    .iter()
+                    .any(|proc_info| group_key(proc_info) == key)
+            {
+                self.process_group_modal = None;
+            }
         }
         let sessions = self.engine.sessions();
         if sessions != self.sessions {
@@ -361,38 +388,13 @@ impl PProxyApp {
         self.sessions.iter().find(|s| s.pid == pid)
     }
 
-    /// Recompute the filtered process list from the current search text and
-    /// proxied-only toggle. The result is cached until one of the inputs
-    /// changes so rendering never re-filters on every frame.
+    /// Recompute the filtered/grouped process list from the current search
+    /// text and proxied-only toggle. The result is cached until one of the
+    /// inputs changes so rendering never re-filters on every frame.
     pub fn rebuild_process_view(&mut self, cx: &mut Context<Self>) {
-        let query = self.process_search.read(cx).value().trim().to_lowercase();
-        let filter_proxied = self.filter_proxied;
-        let matches = |proc_info: &ProcessInfo, sessions: &[SessionInfo]| {
-            if filter_proxied
-                && !sessions
-                    .iter()
-                    .any(|s| s.pid == proc_info.pid && s.state.is_live())
-            {
-                return false;
-            }
-            if query.is_empty() {
-                return true;
-            }
-            proc_info.name.to_lowercase().contains(&query)
-                || proc_info.pid.to_string().contains(&query)
-                || proc_info
-                    .path
-                    .as_deref()
-                    .map(|path| path.to_lowercase().contains(&query))
-                    .unwrap_or(false)
-        };
-        let filtered = self
-            .processes
-            .iter()
-            .filter(|proc_info| matches(proc_info, &self.sessions))
-            .cloned()
-            .collect();
-        self.filtered_processes = filtered;
+        let query = self.process_search.read(cx).value().to_string();
+        self.filtered_groups =
+            build_groups(&self.processes, &self.sessions, &query, self.filter_proxied);
         self.process_view_dirty = false;
     }
 
@@ -406,6 +408,35 @@ impl PProxyApp {
             .rule_for_profile(process_name)
             .cloned()
             .or_else(|| self.config.default_profile().cloned())
+    }
+
+    /// Label shown on the egress pill for an executable name.
+    pub fn egress_label(&self, process_name: &str, lang: Language) -> String {
+        if let Some(profile) = self.config.rule_for_profile(process_name) {
+            return profile.name.clone();
+        }
+        match self.config.default_profile() {
+            Some(default) => match lang {
+                Language::ZhCn => format!("默认 · {}", default.name),
+                Language::En => format!("Default · {}", default.name),
+            },
+            None => t(lang, "未配置", "None").to_string(),
+        }
+    }
+
+    /// Current group of processes sharing the given executable-name key.
+    pub fn process_group_for(&self, key: &str) -> Option<ProcessGroup> {
+        let mut processes: Vec<ProcessInfo> = self
+            .processes
+            .iter()
+            .filter(|proc_info| group_key(proc_info) == key)
+            .cloned()
+            .collect();
+        if processes.is_empty() {
+            return None;
+        }
+        processes.sort_by_key(|proc_info| proc_info.pid);
+        ProcessGroup::from_processes(processes)
     }
 
     /// Run a blocking task on the background executor, then deliver its result
@@ -450,6 +481,7 @@ impl PProxyApp {
                 )),
                 cx,
             );
+            self.process_group_modal = None;
             self.nav = NavPage::Proxies;
             cx.notify();
             return;
@@ -526,6 +558,204 @@ impl PProxyApp {
                         )),
                         cx,
                     ),
+                }
+                app.tick(cx);
+            },
+        );
+    }
+
+    /// Inject every listed instance of one executable with a single
+    /// background task and one summary notification.
+    pub fn inject_group(
+        &mut self,
+        pids: Vec<u32>,
+        process_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pids: Vec<u32> = pids
+            .into_iter()
+            .filter(|pid| !self.injecting.contains(pid))
+            .collect();
+        if pids.is_empty() {
+            return;
+        }
+        let lang = self.lang();
+        let Some(profile) = self.resolve_profile_for(&process_name) else {
+            window.push_notification(
+                Notification::warning(t(
+                    lang,
+                    "还没有可用的出口，请在「出口」页添加一个代理配置",
+                    "No egress available. Add a proxy on the Proxies page first.",
+                )),
+                cx,
+            );
+            self.process_group_modal = None;
+            self.nav = NavPage::Proxies;
+            cx.notify();
+            return;
+        };
+        for pid in &pids {
+            self.injecting.insert(*pid);
+        }
+        cx.notify();
+        let engine = self.engine.clone();
+        let profile_id = profile.id.clone();
+        let profile_name = profile.name.clone();
+        let task_pids = pids.clone();
+        let cleanup_pids = pids;
+        self.run_blocking(
+            window,
+            cx,
+            move || {
+                let mut ok = 0usize;
+                let mut errors = Vec::new();
+                for pid in task_pids {
+                    match engine.inject_process(pid, &profile_id) {
+                        Ok(()) => ok += 1,
+                        Err(err) => errors.push(err.to_string()),
+                    }
+                }
+                (ok, errors)
+            },
+            move |app, (ok, errors), window, cx| {
+                for pid in &cleanup_pids {
+                    app.injecting.remove(pid);
+                }
+                let lang = app.lang();
+                if errors.is_empty() {
+                    window.push_notification(
+                        Notification::success(tf(
+                            lang,
+                            || {
+                                format!(
+                                    "{process_name} 的 {ok} 个进程已接入出口「{profile_name}」"
+                                )
+                            },
+                            || {
+                                format!(
+                                    "{ok} instance(s) of {process_name} now use egress \"{profile_name}\""
+                                )
+                            },
+                        )),
+                        cx,
+                    );
+                } else if ok == 0 {
+                    window.push_notification(
+                        Notification::error(tf(
+                            lang,
+                            || format!("注入失败: {}", errors[0]),
+                            || format!("Injection failed: {}", errors[0]),
+                        )),
+                        cx,
+                    );
+                } else {
+                    window.push_notification(
+                        Notification::warning(tf(
+                            lang,
+                            || {
+                                format!(
+                                    "已接入 {ok} 个进程，另有 {} 个失败: {}",
+                                    errors.len(),
+                                    errors[0]
+                                )
+                            },
+                            || {
+                                format!(
+                                    "Proxied {ok} instance(s); {} failed: {}",
+                                    errors.len(),
+                                    errors[0]
+                                )
+                            },
+                        )),
+                        cx,
+                    );
+                }
+                app.tick(cx);
+            },
+        );
+    }
+
+    /// Pause proxying on every listed instance with one summary notification.
+    pub fn stop_group(
+        &mut self,
+        pids: Vec<u32>,
+        process_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pids: Vec<u32> = pids
+            .into_iter()
+            .filter(|pid| !self.injecting.contains(pid))
+            .collect();
+        if pids.is_empty() {
+            return;
+        }
+        for pid in &pids {
+            self.injecting.insert(*pid);
+        }
+        cx.notify();
+        let engine = self.engine.clone();
+        let task_pids = pids.clone();
+        let cleanup_pids = pids;
+        self.run_blocking(
+            window,
+            cx,
+            move || {
+                let mut ok = 0usize;
+                let mut errors = Vec::new();
+                for pid in task_pids {
+                    match engine.stop_process(pid) {
+                        Ok(()) => ok += 1,
+                        Err(err) => errors.push(err.to_string()),
+                    }
+                }
+                (ok, errors)
+            },
+            move |app, (ok, errors), window, cx| {
+                for pid in &cleanup_pids {
+                    app.injecting.remove(pid);
+                }
+                let lang = app.lang();
+                if errors.is_empty() {
+                    window.push_notification(
+                        Notification::success(tf(
+                            lang,
+                            || format!("已暂停 {process_name} 的 {ok} 个进程"),
+                            || format!("Paused proxying for {ok} instance(s) of {process_name}"),
+                        )),
+                        cx,
+                    );
+                } else if ok == 0 {
+                    window.push_notification(
+                        Notification::error(tf(
+                            lang,
+                            || format!("停止失败: {}", errors[0]),
+                            || format!("Failed to pause: {}", errors[0]),
+                        )),
+                        cx,
+                    );
+                } else {
+                    window.push_notification(
+                        Notification::warning(tf(
+                            lang,
+                            || {
+                                format!(
+                                    "已暂停 {ok} 个进程，另有 {} 个失败: {}",
+                                    errors.len(),
+                                    errors[0]
+                                )
+                            },
+                            || {
+                                format!(
+                                    "Paused {ok} instance(s); {} failed: {}",
+                                    errors.len(),
+                                    errors[0]
+                                )
+                            },
+                        )),
+                        cx,
+                    );
                 }
                 app.tick(cx);
             },
@@ -684,14 +914,20 @@ impl PProxyApp {
             None => ProxyProfile::new(name, protocol, host, port, username, password),
         };
         let result = match &editing_id {
-            Some(_) => self.engine.update_profile(profile.clone()),
-            None => self.engine.add_profile(profile.clone()).map(|_| ()),
+            Some(_) => self.engine.update_profile(profile.clone()).map(|_| None),
+            None => self.engine.add_profile(profile.clone()).map(Some),
         };
         match result {
-            Ok(()) => {
+            Ok(created_id) => {
                 let updated = editing_id.is_some();
                 self.profile_form = None;
                 self.config = self.engine.config();
+                if let Some(id) = created_id
+                    && let Some(form) = self.rule_form.as_mut()
+                    && form.profile_id.is_none()
+                {
+                    form.profile_id = Some(id);
+                }
                 let lang = self.lang();
                 window.push_notification(
                     Notification::success(tf(
@@ -920,6 +1156,112 @@ impl PProxyApp {
         cx.notify();
     }
 
+    pub fn open_rule_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let lang = self.lang();
+        let process_name = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t(lang, "例如 firefox.exe", "e.g. firefox.exe"))
+        });
+        self.rule_form = Some(RuleForm {
+            process_name,
+            profile_id: self.config.default_profile().map(|p| p.id.clone()),
+            auto_inject: self.config.settings.auto_inject,
+            error: None,
+        });
+        cx.notify();
+    }
+
+    pub fn close_rule_form(&mut self, cx: &mut Context<Self>) {
+        self.rule_form = None;
+        cx.notify();
+    }
+
+    pub fn save_rule_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(form) = self.rule_form.as_ref() else {
+            return;
+        };
+        let input = form.process_name.read(cx).value().to_string();
+        let profile_id = form.profile_id.clone();
+        let auto_inject = form.auto_inject;
+        let lang = self.lang();
+
+        let normalized = match parse_rule_name(&input) {
+            Ok(name) => name,
+            Err(RuleNameError::Empty) => {
+                if let Some(form) = self.rule_form.as_mut() {
+                    form.error = Some(
+                        t(lang, "请输入可执行文件名", "Enter an executable file name").to_string(),
+                    );
+                }
+                cx.notify();
+                return;
+            }
+            Err(RuleNameError::Invalid) => {
+                if let Some(form) = self.rule_form.as_mut() {
+                    form.error = Some(
+                        t(
+                            lang,
+                            "只填写可执行文件名（如 firefox.exe），不要包含路径或非法字符",
+                            "Enter only the executable name (e.g. firefox.exe), without a path or invalid characters",
+                        )
+                        .to_string(),
+                    );
+                }
+                cx.notify();
+                return;
+            }
+        };
+
+        let Some(profile_id) = profile_id.filter(|id| self.config.profile(id).is_some()) else {
+            if let Some(form) = self.rule_form.as_mut() {
+                form.error = Some(t(lang, "请选择出口", "Choose an egress").to_string());
+            }
+            cx.notify();
+            return;
+        };
+        let profile_name = self
+            .config
+            .profile(&profile_id)
+            .map(|profile| profile.name.clone())
+            .unwrap_or_default();
+        let existed = self.config.rule_for(&normalized).is_some();
+
+        match self
+            .engine
+            .upsert_rule(&normalized, &profile_id, auto_inject)
+        {
+            Ok(()) => {
+                self.rule_form = None;
+                self.config = self.engine.config();
+                self.process_view_dirty = true;
+                window.push_notification(
+                    Notification::success(tf(
+                        lang,
+                        || {
+                            format!(
+                                "{}规则 {normalized} → 出口「{profile_name}」",
+                                if existed { "已更新" } else { "已添加" }
+                            )
+                        },
+                        || {
+                            format!(
+                                "{} rule {normalized} → egress \"{profile_name}\"",
+                                if existed { "Updated" } else { "Added" }
+                            )
+                        },
+                    )),
+                    cx,
+                );
+                cx.notify();
+            }
+            Err(err) => {
+                if let Some(form) = self.rule_form.as_mut() {
+                    form.error = Some(err.to_string());
+                }
+                cx.notify();
+            }
+        }
+    }
+
     pub fn update_settings(
         &mut self,
         window: &mut Window,
@@ -998,21 +1340,28 @@ impl PProxyApp {
     }
 
     pub fn remove_rule(&mut self, process_name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let lang = self.lang();
         match self.engine.remove_rule(process_name) {
             Ok(()) => {
                 self.config = self.engine.config();
-            }
-            Err(err) => {
-                let lang = self.lang();
+                self.process_view_dirty = true;
                 window.push_notification(
-                    Notification::error(tf(
+                    Notification::info(tf(
                         lang,
-                        || format!("删除规则失败: {err}"),
-                        || format!("Failed to delete rule: {err}"),
+                        || format!("已删除规则 {process_name}"),
+                        || format!("Deleted rule {process_name}"),
                     )),
                     cx,
-                )
+                );
             }
+            Err(err) => window.push_notification(
+                Notification::error(tf(
+                    lang,
+                    || format!("删除规则失败: {err}"),
+                    || format!("Failed to delete rule: {err}"),
+                )),
+                cx,
+            ),
         }
         cx.notify();
     }
@@ -1198,6 +1547,7 @@ impl PProxyApp {
     fn render_page(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         match self.nav {
             NavPage::Processes => self.render_processes(p, cx).into_any_element(),
+            NavPage::Rules => self.render_rules(p, cx).into_any_element(),
             NavPage::Proxies => self.render_proxies(p, cx).into_any_element(),
             NavPage::Logs => self.render_logs(p, cx).into_any_element(),
             NavPage::Settings => self.render_settings(p, cx).into_any_element(),
@@ -1225,7 +1575,7 @@ impl Render for PProxyApp {
             t(lang, "待命中", "Idle").to_string()
         };
         let title_bar = TitleBar::new()
-            .bg(p.bg)
+            .bg(p.title_bg)
             .border_b_1()
             .border_color(p.border)
             .child(
@@ -1263,6 +1613,8 @@ impl Render for PProxyApp {
             .relative()
             .size_full()
             .bg(p.bg)
+            .border_1()
+            .border_color(p.window_border)
             .text_color(p.fg)
             .child(title_bar)
             .child(
@@ -1273,6 +1625,12 @@ impl Render for PProxyApp {
                     .child(self.render_sidebar(&p, cx))
                     .child(div().flex_1().min_w_0().h_full().child(page)),
             );
+        if self.process_group_modal.is_some() {
+            root = root.child(self.render_process_group_modal(&p, cx));
+        }
+        if self.rule_form.is_some() {
+            root = root.child(self.render_rule_form_modal(&p, cx));
+        }
         if self.profile_form.is_some() {
             root = root.child(self.render_profile_form_modal(&p, cx));
         }
@@ -1284,6 +1642,38 @@ impl Render for PProxyApp {
         }
         root
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleNameError {
+    Empty,
+    Invalid,
+}
+
+/// Validate and normalize a user-entered executable file name for a rule.
+/// Only a bare file name is accepted (paths and wildcard characters are
+/// rejected); the `.exe` suffix is appended when missing.
+pub fn parse_rule_name(input: &str) -> Result<String, RuleNameError> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err(RuleNameError::Empty);
+    }
+    if trimmed.len() > 260
+        || trimmed.chars().any(|c| {
+            c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        })
+    {
+        return Err(RuleNameError::Invalid);
+    }
+    let normalized = pproxy_core::normalize_process_name(trimmed);
+    if normalized.is_empty()
+        || normalized
+            .chars()
+            .all(|c| c == '.' || c == ' ' || c == '\t')
+    {
+        return Err(RuleNameError::Invalid);
+    }
+    Ok(normalized)
 }
 
 impl Drop for PProxyApp {
@@ -1298,4 +1688,33 @@ impl Drop for PProxyApp {
 /// Used by the settings page to show whether the hook DLL is available.
 pub fn hook_dll_available(arch: Arch) -> bool {
     pproxy_injector::hook_dll::hook_dll_path(arch).is_ok()
+}
+
+#[cfg(test)]
+mod rule_name_tests {
+    use super::{RuleNameError, parse_rule_name};
+
+    #[test]
+    fn accepts_bare_executable_names_and_adds_exe_suffix() {
+        assert_eq!(parse_rule_name("firefox.exe").unwrap(), "firefox.exe");
+        assert_eq!(parse_rule_name("  Firefox ").unwrap(), "firefox.exe");
+        assert_eq!(parse_rule_name("my app").unwrap(), "my app.exe");
+        assert_eq!(parse_rule_name("my.tool").unwrap(), "my.tool");
+    }
+
+    #[test]
+    fn rejects_empty_paths_and_wildcards() {
+        assert_eq!(parse_rule_name("   "), Err(RuleNameError::Empty));
+        for bad in [
+            "C:\\Program Files\\firefox.exe",
+            "folder/app.exe",
+            "*.exe",
+            "a?.exe",
+            "bad:name.exe",
+            "..",
+            ".",
+        ] {
+            assert_eq!(parse_rule_name(bad), Err(RuleNameError::Invalid), "{bad}");
+        }
+    }
 }

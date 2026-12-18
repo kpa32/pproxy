@@ -9,7 +9,7 @@ PProxy 由 6 个 crate 组成，纯逻辑与 Windows API 隔离，便于单元�
 | `pproxy-core` | lib | 不依赖 Windows API 的纯逻辑：配置模型与持久化、SOCKS5 / HTTP CONNECT 编解码、假 IP 池、绕过规则、IPC 消息与分帧、i18n 静态翻译辅助 |
 | `pproxy-injector` | lib | Windows 侧引擎：进程枚举与快照缓存、DLL 单次注入、命名管道客户端、会话管理、自动注入 watcher、出口探针 |
 | `pproxy-hook` | cdylib | 注入目标进程并**常驻**的 DLL：MinHook 拦截 Winsock DNS/TCP/UDP API，直接连接上游代理解析/转发，提供 IPC 管道服务端 |
-| `pproxy-app` | bin (`pproxy.exe`) | GPUI + GPUI Kit 桌面界面：进程 / 出口 / 日志 / 设置四页、自绘标题栏、圆角窗口、系统托盘、进程图标、多语言 |
+| `pproxy-app` | bin (`pproxy.exe`) | GPUI + GPUI Kit 桌面界面：进程 / 规则 / 出口 / 日志 / 设置五页、自绘标题栏、圆角窗口、系统托盘、进程图标、多语言 |
 | `pproxy-wow64` | bin (32 位) | 极简辅助程序：输出本进程 `kernel32!LoadLibraryW` / `FreeLibrary` 地址，供 64 位注入器注入 32 位 WOW64 进程 |
 | `pproxy-testkit` | lib + bin | `pproxy-test-target` 靶机、mock SOCKS5/HTTP 代理、测试守卫，仅用于测试 |
 
@@ -87,6 +87,7 @@ pproxy_hook.dll
 - `Engine::shutdown`：停止 watcher、设置 `shutting_down`、关闭所有客户端管道并 join 会话线程；**不发送 `Disable`**，常驻 Hook 保留当前配置，供下次启动的 PProxy 重新连接。
 - `Engine::refresh_processes` 使用可复用 `ProcessCache`：每秒扫描只对新增 PID 调用 `OpenProcess` / `QueryFullProcessImageNameW` / `IsWow64Process2`，同名存活 PID 复用 path / arch；路径查询默认使用栈上 2 KiB 缓冲，超长路径才回退 64 KiB 堆缓冲。
 - `auto_inject_scan` 跳过所有已有 session 的 PID（包括 `Disabled`），因此不会反复注入，也不会自动恢复被手动暂停的进程。
+- 规则按**可执行文件名**保存，可在目标程序未运行时通过「规则」页预先创建；watcher 扫描到匹配进程启动（或规则保存时进程已在运行）即自动注入。规则只匹配该 exe 本身，**不继承子进程**；子进程需要代理时由用户单独添加规则。
 
 ## 4. Hook 处理细节
 
@@ -134,21 +135,22 @@ pproxy_hook.dll
 - 路径优先级：`PPROXY_CONFIG_PATH` 环境变量 > 程序目录存在 `portable.txt`（绿色便携版标记）时的同目录 `config.json` > 默认 `~/.pproxy/config.json`（`%USERPROFILE%\.pproxy\config.json`）
 - JSON 文档：`profiles`、`default_profile_id`、`rules`、`settings`（`theme`、`language`、`proxy_failure`、`remote_dns`、`proxy_udp`、`bypass_lan`、`auto_inject`）
 - 写入采用同目录 `.json.new` + `sync_all` + 原子 `rename`；读取容忍 UTF-8 BOM，拒绝高于当前 schema 的版本，损坏文件回退默认配置并在日志页报错
-- 手动或自动注入成功后自动 upsert 规则（保留已有规则的 `auto_inject` 标志；新规则继承全局 `auto_inject`）
+- 规则来源：规则页「新建规则」可预先按 exe 名绑定出口（要求合法 exe 文件名，禁止路径与通配符字符）；手动或自动注入成功后也会自动 upsert 规则（保留已有规则的 `auto_inject` 标志；新规则继承全局 `auto_inject`）
 - 设置页修改 `remote_dns` / `proxy_udp` / `bypass_lan` / `proxy_failure` / `language` 会向所有 Active/Connecting 会话推送 `Update`；`Disabled` 会话不会收到更新，避免误启用
 
 ## 6. 桌面界面
 
 - 单实体 `PProxyApp`（`crates/pproxy-app/src/app.rs`），页面渲染拆分在 `pages/` 下
 - 每 350ms 轮询引擎快照（进程缓存、会话、日志增量、配置），仅在变化时 `cx.notify()`；启动后首次快照期间以 40ms / 80ms 快速轮询
-- **进程列表性能**：`uniform_list` 虚拟化，只构建/布局可见行；搜索筛选结果缓存在 `filtered_processes`，仅在输入、进程或会话变化时重算
+- **进程列表性能与分组**：`uniform_list` 虚拟化，只构建/布局可见行；纯逻辑模块 `process_view`（有单元测试）按搜索 / 仅已代理筛选并缓存 `filtered_groups`；同可执行文件名的进程合并为一个 `ProcessGroup` 行（显示实例数），点击行或「查看」打开实例二级列表（单实例代理/停止 + 全部代理/全部停止）；列表右侧叠加常显 `Scrollbar`（`ScrollbarMode::Always`），滚轮与拖动共用 `UniformListScrollHandle`
+- **规则页**：独立「规则」页（`pages/rules.rs`）列出全部 exe→出口规则、运行/已代理统计、自动注入开关与删除；「新建规则」弹窗可输入未运行的 exe 名并选择出口，保存时 `parse_rule_name` 校验为裸文件名；若全局自动注入关闭会显示提示横幅。规则只匹配 exe 本身，不继承子进程
 - **窗口**：默认 16:9（1152×648，按主屏工作区等比缩放以适配高 DPI 小屏），最小尺寸 820×460（同样受工作区约束）；GUI 子系统（`#![cfg_attr(not(test), windows_subsystem = "windows")]`），启动无控制台
-- **自绘标题栏**：gpui-component `TitleBar`（`TitleBar::window_options()` + `appears_transparent`），最小化/最大化/关闭走 `WindowControlArea` 命中测试
+- **自绘标题栏**：gpui-component `TitleBar`（`TitleBar::window_options()` + `appears_transparent`），最小化/最大化/关闭走 `WindowControlArea` 命中测试；浅色主题标题栏使用灰色底面 `#e8ecef`（深色 `#0f1114`），根容器 1px 外描边 `#c5ced6` / `#3a424c`，使窗口在白底背景上边界清晰
 - **圆角窗口**（`window_chrome.rs`）：优先 `DwmSetWindowAttribute(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND)`（Windows 11）；返回失败（Windows 10）时子类化窗口过程，`WM_SIZE` 时 `CreateRoundRectRgn` + `SetWindowRgn` 更新圆角区域，最大化时恢复方形，DPI 变化按 `GetDpiForWindow` 缩放半径
 - **系统托盘**（`tray.rs`）：独立线程 + `HWND_MESSAGE` 窗口持有 `Shell_NotifyIconW`；`window.on_window_should_close` 直接 `ShowWindowAsync(SW_HIDE)` 隐藏到托盘（返回 `false`，无气泡提示）；托盘左键恢复窗口，右键菜单 显示主窗口 / 隐藏到托盘 / 退出 PProxy；菜单与提示随 `language` 更新
 - **进程图标**（`icons.rs`）：`SHGetFileInfoW(SHGFI_ICON | SHGFI_LARGEICON)` → RGBA → PNG → `gpui::Image`，按可执行路径小写缓存，后台批量提取；运行时绘制品牌 `HICON`（翡翠绿圆角块 + 白色路由图形）供窗口与托盘使用
 - **品牌资源**：`assets/pproxy.ico`（由 `cargo run -p pproxy-app --example gen_icon` 生成，多尺寸 PNG 载荷）与版本信息通过 `build.rs` + `embed-resource` 嵌入 `pproxy.exe`
-- **主题**：柔和炭灰/浅灰中性色（非纯黑）+ 翡翠绿强调色：`ink #047857`（亮）/ `#238636`（暗），`accent_text #047857` / `#3fb950`，`accent_soft #ecfdf5` / `#14261b`，正文字色 `#24292f` / `#e6e8eb`；`apply_theme` 同时把配色投影到 gpui-component（按钮 `primary`、开关、焦点环、通知等）
+- **主题**：柔和炭灰/浅灰中性色（非纯黑）+ 翡翠绿强调色：`ink #047857`（亮）/ `#238636`（暗），`accent_text #047857` / `#3fb950`，`accent_soft #ecfdf5` / `#14261b`，正文字色 `#24292f` / `#e6e8eb`，标题栏 `title_bg #e8ecef` / `#0f1114`，外描边 `window_border #c5ced6` / `#3a424c`；`apply_theme` 同时把配色投影到 gpui-component（按钮 `primary`、开关、焦点环、通知等）
 - **多语言**：`Settings.language`（`zh_cn` / `en`），UI 文案使用 `i18n::t/tf` 内联双语，引擎与 Hook 日志通过 `pproxy_core::i18n::t` 选择语言；切换语言会更新搜索框占位符、托盘菜单与已启用 Hook 的日志语言；系统/安装包文案（README、Inno Setup 安装向导中/英文）同步提供
 
 ## 7. 测试架构

@@ -1,10 +1,7 @@
 //! Settings page: appearance, language, traffic switches, process rules and about.
 
-use gpui_kit::assets::IconName;
-use gpui_kit::component::Sizable as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Icon, h_flex, v_flex};
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use pproxy_core::{Language, ProxyFailurePolicy, Settings, ThemePreference};
@@ -58,7 +55,6 @@ impl PProxyApp {
                     .pb(px(10.))
                     .child(self.card_appearance(p, cx))
                     .child(self.card_traffic(p, cx))
-                    .child(self.card_rules(p, cx))
                     .child(self.card_about(p)),
             );
         v_flex()
@@ -69,8 +65,8 @@ impl PProxyApp {
                 t(lang, "设置", "Settings"),
                 t(
                     lang,
-                    "外观、语言、流量处理与进程规则",
-                    "Appearance, language, traffic handling and process rules",
+                    "外观、语言与流量处理；进程规则请在「规则」页管理",
+                    "Appearance, language and traffic handling; manage process rules on the Rules page",
                 ),
                 div(),
                 p,
@@ -361,8 +357,8 @@ impl PProxyApp {
                     title: t(lang, "自动注入进程规则", "Auto-inject process rules"),
                     desc: t(
                         lang,
-                        "当匹配规则的可执行文件启动时，自动注入并接入其绑定的出口",
-                        "Automatically inject matching executables when they start and attach their bound egress",
+                        "当匹配规则的可执行文件启动时，自动注入并接入其绑定的出口（仅按 exe 名匹配，不继承子进程）",
+                        "Automatically inject matching executables when they start and attach their bound egress (executable name only; child processes are not inherited)",
                     ),
                     checked: settings.auto_inject,
                 },
@@ -385,143 +381,6 @@ impl PProxyApp {
                 p,
             ))
             .child(rows)
-    }
-
-    fn card_rules(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
-        let lang = self.lang();
-        let rules = self.config.rules.clone();
-        let content: AnyElement = if rules.is_empty() {
-            v_flex()
-                .items_center()
-                .gap(px(4.))
-                .py(px(18.))
-                .child(
-                    div()
-                        .text_size(px(12.5))
-                        .text_color(p.muted_fg)
-                        .child(t(lang, "暂无进程规则", "No process rules yet")),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(p.muted_fg)
-                        .child(t(
-                            lang,
-                            "在「进程」页为进程选择出口并开启代理后，这里会自动保存绑定",
-                            "Choose an egress and enable proxying on the Processes page to save a binding here",
-                        )),
-                )
-                .into_any_element()
-        } else {
-            let mut items: Vec<AnyElement> = Vec::new();
-            for (index, rule) in rules.iter().enumerate() {
-                let profile_name = self
-                    .config
-                    .profile(&rule.profile_id)
-                    .map(|profile| profile.name.clone());
-                let name = rule.process_name.clone();
-                let name_for_switch = name.clone();
-                let name_for_delete = name.clone();
-                let switch = Switch::new(ElementId::Name(format!("rule-auto-{index}").into()))
-                    .checked(rule.auto_inject)
-                    .on_change(cx.listener(move |this, next: &bool, window, cx| {
-                        this.toggle_rule_auto(&name_for_switch, *next, window, cx);
-                    }));
-                let delete = Button::new(ElementId::Name(format!("rule-del-{index}").into()))
-                    .ghost()
-                    .small()
-                    .label(t(lang, "删除", "Delete"))
-                    .text_color(p.danger)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.remove_rule(&name_for_delete, window, cx);
-                    }));
-                let target_line: AnyElement = match profile_name {
-                    Some(profile_name) => div()
-                        .text_size(px(11.5))
-                        .text_color(p.muted_fg)
-                        .child(match lang {
-                            Language::ZhCn => format!("出口 · {profile_name}"),
-                            Language::En => format!("Egress · {profile_name}"),
-                        })
-                        .into_any_element(),
-                    None => div()
-                        .text_size(px(11.5))
-                        .text_color(p.danger)
-                        .child(t(lang, "绑定的出口已被删除", "Bound egress was deleted"))
-                        .into_any_element(),
-                };
-                items.push(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .gap(px(10.))
-                        .py(px(8.))
-                        .when(index > 0, |el| el.border_t_1().border_color(p.border))
-                        .child(
-                            div()
-                                .size(px(26.))
-                                .flex_none()
-                                .rounded(px(6.))
-                                .bg(p.field)
-                                .border_1()
-                                .border_color(p.border)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(
-                                    Icon::new(IconName::Cpu)
-                                        .with_size(px(13.))
-                                        .text_color(p.muted_fg),
-                                ),
-                        )
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap(px(1.))
-                                .child(
-                                    div()
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(p.fg)
-                                        .truncate()
-                                        .child(name),
-                                )
-                                .child(target_line),
-                        )
-                        .child(
-                            h_flex()
-                                .flex_none()
-                                .items_center()
-                                .gap(px(8.))
-                                .child(div().text_size(px(11.)).text_color(p.muted_fg).child(t(
-                                    lang,
-                                    "自动注入",
-                                    "Auto-inject",
-                                )))
-                                .child(switch)
-                                .child(delete),
-                        )
-                        .into_any_element(),
-                );
-            }
-            v_flex().mt(px(6.)).children(items).into_any_element()
-        };
-        ui::card(p)
-            .w_full()
-            .p(px(16.))
-            .flex()
-            .flex_col()
-            .child(section_heading(
-                t(lang, "进程规则", "Process rules"),
-                t(
-                    lang,
-                    "按可执行文件名保存的出口绑定；开启自动注入后，进程启动时会自动接入代理",
-                    "Egress bindings saved by executable name; auto-inject attaches matching processes on start",
-                ),
-                p,
-            ))
-            .child(content)
     }
 
     fn card_about(&self, p: &Palette) -> Div {

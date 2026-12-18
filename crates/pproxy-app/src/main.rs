@@ -7,6 +7,7 @@ mod app;
 mod i18n;
 mod icons;
 mod pages;
+mod process_view;
 mod theme;
 mod tray;
 mod ui;

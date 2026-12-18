@@ -33,7 +33,7 @@ cargo test -p pproxy-testkit --test e2e -- --nocapture
 | `pproxy-core` | 配置增删改 / 规则归一化 / 校验、默认策略 `Block` 与缺省字段反序列化、配置存储原子写与 BOM / 损坏 / 版本处理、`~/.pproxy` 默认路径、SOCKS5 客户端编解码与错误分支、HTTP CONNECT 编解码、假 IP 池分配 / 回查 / 淘汰、绕过规则边界、IPC 分帧与超限保护、i18n 选择 |
 | `pproxy-injector` | 进程枚举与快照缓存（重复刷新复用 path / arch）/ 架构查询 / 存活判断 / 模块基址、DLL 与 WOW64 辅助程序查找、WOW64 地址输出解析、管道客户端连接超时 / 往返 / 多帧合并 / EOF、出口探针与拒绝路径、引擎配置持久化 / 日志环形缓冲 / 错误路径 |
 | `pproxy-hook` | sockaddr ↔ Target 转换（IPv4/IPv6/IPv4-mapped）、代理 sockaddr 构造、DNS 决策矩阵、服务名解析、伪造 ADDRINFO 链表构造、路由判定（本地 / 局域网 / 公网 / 假 IP）、主机名解析、UDP 最近目的映射、FD_SET / WSABUF 辅助函数、Hook 管道服务端与客户端断开重建、Windows connect 失败后 socket 可复用性 |
-| `pproxy-app` | 品牌托盘 `HICON` 生成、多分辨率 ICO 生成（PNG 载荷校验）、进程图标提取（当前可执行文件 → 合法 PNG）、缺失路径返回 `None`、托盘消息窗口创建 / 清理、托盘提示文本截断、便携模式配置路径解析、16:9 窗口尺寸适配高 DPI 小屏、圆角半径 DPI 缩放 |
+| `pproxy-app` | 品牌托盘 `HICON` 生成、多分辨率 ICO 生成（PNG 载荷校验）、进程图标提取（当前可执行文件 → 合法 PNG）、缺失路径返回 `None`、托盘消息窗口创建 / 清理、托盘提示文本截断、便携模式配置路径解析、16:9 窗口尺寸适配高 DPI 小屏、圆角半径 DPI 缩放、进程视图按 exe 合并分组 / 同名搜索匹配全部实例 / PID 搜索匹配单实例 / 仅已代理过滤、规则名校验（裸文件名、自动补 `.exe`、拒绝路径与通配符） |
 
 ### 2. 端到端测试（`crates/pproxy-testkit/tests/e2e.rs`）
 
@@ -49,7 +49,7 @@ cargo test -p pproxy-testkit --test e2e -- --nocapture
 | `engine_reattaches_to_resident_hook_after_restart` | 销毁 Engine 后常驻 Hook 继续按最后配置代理；新 Engine 自动发现并重新连接同一模块（不重新注入）；停止/退出后会话清理 |
 | `wow64_x86_target_injects_proxies_and_toggles_without_unload` | 32 位 WOW64 靶机：通过 `pproxy-wow64.exe` 解析 32 位 `LoadLibraryW` / `FreeLibrary` 地址，注入 x86 Hook DLL，代理、暂停、恢复均不卸载模块 |
 | `remote_dns_disabled_leaves_resolution_local` | 关闭远程 DNS 后不拦截解析，不联系代理 |
-| `auto_inject_rule_injects_once_and_does_not_reenable_paused_process` | watcher 匹配规则只注入一次；重复扫描不重复注入；手动暂停后 watcher 不会自动恢复，且模块保持加载 |
+| `auto_inject_rule_injects_once_and_does_not_reenable_paused_process` | **目标进程启动前**创建规则；watcher 匹配启动的进程自动注入且只注入一次；重复扫描不重复注入；手动暂停后 watcher 不会自动恢复，且模块保持加载 |
 | `profile_probe_works_for_socks5_and_http` | 「测试连接」探针走真实 SOCKS5/HTTP 握手；错误密码返回认证失败 |
 | `block_policy_blocks_when_proxy_offline_and_recovers_without_reinject` | 默认 `Block`：代理离线时连接失败、日志记录阻断且无直连回退；同端口重启代理并等待 5s 冷却后下一条连接自动恢复代理，不重新注入 |
 | `direct_policy_falls_back_then_returns_to_proxy_after_recovery` | `Direct`：代理离线时记录回退直连（冷却期内不重复告警）；代理恢复并过冷却后下一条连接自动回到代理并记录恢复 |
@@ -65,10 +65,10 @@ cargo test -p pproxy-testkit --test e2e -- --nocapture
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/screenshot.ps1 -OutFile docs/screenshots/processes.png
-powershell -ExecutionPolicy Bypass -File scripts/screenshot.ps1 -OutFile docs/screenshots/proxies.png -NavIndex 1
+powershell -ExecutionPolicy Bypass -File scripts/screenshot.ps1 -OutFile docs/screenshots/proxies.png -NavIndex 2
 ```
 
-可用 `PPROXY_CONFIG_PATH` 指向临时配置来做演示数据，不污染用户真实配置；`-NavIndex` 坐标随界面布局更新（新侧边栏 `x=0.093`，`y=0.234+0.054*i`）。截图脚本会还原光标位置，避免 hover 样式进入截图。
+可用 `PPROXY_CONFIG_PATH` 指向临时配置来做演示数据，不污染用户真实配置；演示规则请使用本机未运行的 exe 名，避免启动界面时自动注入真实应用。`-NavIndex` 坐标随界面布局更新（五页顺序：进程 0 / 规则 1 / 出口 2 / 日志 3 / 设置 4；侧边栏 `x=0.093`，`y=0.234+0.054*i`）。截图脚本会把窗口置顶、移开光标并触发一次鼠标移动，避免 hover 样式进入截图。
 
 ## 测试纪律
 

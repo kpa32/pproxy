@@ -8,7 +8,7 @@
 
 ## Features
 
-- **Per-process proxying** — live process list with search (name / PID / path) and a proxied-only filter; pick an egress and click **Proxy** / **Stop**. The list uses virtualized rendering (only visible rows are built) and cached filtering, so it stays smooth with hundreds of processes.
+- **Per-process proxying** — live process list with search (name / PID / path), a proxied-only filter and an always-visible scrollbar; pick an egress and click **Proxy** / **Stop**. Processes sharing an executable name (e.g. 17 `firefox.exe` instances) are merged into one row with an instance count; clicking the row opens a secondary list with every instance, per-instance controls and **Proxy all** / **Stop all**. The list uses virtualized rendering and cached filtering, so it stays smooth with hundreds of processes.
 - **Egress profiles** — reusable **SOCKS5** (no auth / RFC 1929 username-password) and **HTTP CONNECT** (Basic auth) profiles, with a built-in connectivity probe that reports latency.
 - **TCP** — hooks `connect`, `WSAConnect`, `WSAConnectByNameA/W`, `WSAConnectByList` and `ConnectEx`; the proxy handshake completes before `connect` returns to the application.
 - **DNS** — hooks `getaddrinfo` / `GetAddrInfoW` (and `freeaddrinfo` / `FreeAddrInfoW`), returns fake IPs from `198.18.0.0/15` and resolves the domain at the proxy (SOCKS5 domain request / HTTP CONNECT), preventing local DNS leaks.
@@ -22,9 +22,9 @@
   - **Block (fail-closed)** — when the upstream proxy is unreachable or times out, connections fail; traffic never falls back to a direct connection (no IP/DNS leak). After a short cooldown the next connection retries the proxy automatically.
   - **Direct (fail-open)** — only proxy unreachable / handshake timeout falls back to a direct local connection; a reachable proxy rejecting authentication or the request never falls back. A cooldown (5 s) avoids paying the handshake timeout on every connection; after it, the next connection tries the proxy first and automatically returns to proxying once the proxy is back.
   - UDP follows the same policy (including UDP on HTTP profiles, which cannot carry UDP). Existing established connections cannot be migrated between proxy and direct paths; they follow the policy only when newly created.
-- **Rules & auto-inject** — bind an executable name to an egress; the watcher injects matching processes when they start. Paused processes are never auto-resumed, and a running process is never injected twice.
+- **Rules & auto-inject** — manage executable-name → egress rules on the dedicated **Rules** page, including for applications that are **not running yet**: enter an executable name (e.g. `firefox.exe`), choose an egress and save; the watcher injects it automatically when it launches (or right away if it is already running). Rules match the executable file name only — **child processes are never inherited**, add a separate rule for a child executable if needed. Paused processes are never auto-resumed, and a running process is never injected twice.
 - **Live logs** — lifecycle, TCP, DNS, UDP and error events, filterable by level, pause/resume, clear.
-- **Modern desktop UI** — GPUI + GPUI Kit with a custom frameless title bar, rounded window corners (Windows 11 DWM corners; Windows 10 rounded window region fallback), 16:9 default window clamped to the display work area, a quiet charcoal/gray theme with an emerald accent, light / dark / system themes, and **English / 简体中文** UI + log language switching.
+- **Modern desktop UI** — GPUI + GPUI Kit with a custom frameless title bar on a distinct gray surface plus a subtle outer window border (the light window stays clearly separated from other white windows), rounded window corners (Windows 11 DWM corners; Windows 10 rounded window region fallback), 16:9 default window clamped to the display work area, a quiet charcoal/gray theme with an emerald accent, light / dark / system themes, and **English / 简体中文** UI + log language switching.
 - **Process icons & tray** — real shell icons per executable (cached, extracted on the background executor); tray icon with show/hide/quit menu, no tray balloon on close.
 - **No console window** — GUI subsystem binary; the 32-bit WOW64 helper is spawned with `CREATE_NO_WINDOW`.
 - **Clean unload / fail-open** — if PProxy exits, hooks keep their last state; if the hook can't install or connect, the target behaves as if nothing was injected. Target process exit unloads the DLL naturally.
@@ -51,6 +51,7 @@ Detailed design: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 ## Security boundaries and limitations
 
 - Injection requires the **same user and integrity level** as the target. Proxying elevated processes requires running PProxy as administrator. 32-bit (WOW64) targets need the bundled `pproxy_hook_x86.dll` and `pproxy-wow64.exe`.
+- Rules match by **bare executable file name** (case-insensitive) only. Child processes are not automatically covered; create a rule for each child executable you want to proxy.
 - All proxy handshakes and forwarding happen inside the target process. Proxy credentials are passed over per-PID local named pipes; the configuration file is stored at `~/.pproxy/config.json` (or next to the executable in portable mode) and relies on Windows user-profile permissions. Credentials are stored in plain text JSON.
 - `Block` is the default failure policy so an unavailable proxy never silently leaks direct traffic; `Direct` is an explicit opt-in with the trade-offs described above.
 - HTTP profiles cannot carry UDP; with `Block` their UDP traffic is blocked, with `Direct` it goes direct. UDP calls using overlapped I/O (`lpOverlapped` non-null) and `WSAEventSelect` notifications are not intercepted and pass through. `GetAddrInfoExW` is not hooked.
@@ -107,9 +108,10 @@ Development run: `cargo run -p pproxy-app`.
 ### Quick usage
 
 1. Open **Proxies**, click **New Proxy**, enter your SOCKS5 or HTTP proxy (e.g. local Clash `SOCKS5 / 127.0.0.1 / 7890`), click **Test** to verify, then **Save**.
-2. Open **Processes**, find the target process; click the egress pill to bind it to a specific proxy (or use the default).
+2. Open **Processes**, find the target process (or expand a grouped executable to pick an instance); click the egress pill to bind it to a specific proxy (or use the default).
 3. Click **Proxy** — the status becomes **Proxied**. Click **Stop** to pause routing; the hook stays resident and **Proxy** resumes it without re-injecting.
-4. Use **Settings** to change theme, language, remote DNS, UDP proxying, LAN bypass, auto-inject, and the proxy failure policy (**Block network** by default, or **Direct fallback**).
+4. To configure an application **before it starts**, open **Rules** → **New Rule**, enter its executable name (e.g. `firefox.exe`) and choose an egress; save with **Auto-inject on launch** enabled. It will be injected automatically when launched (or immediately if already running). Add separate rules for any child executables — child processes are not inherited.
+5. Use **Settings** to change theme, language, remote DNS, UDP proxying, LAN bypass, auto-inject and the proxy failure policy (**Block network** by default, or **Direct fallback**).
 
 ## Project layout
 
@@ -140,8 +142,8 @@ cargo build -p pproxy-testkit --bin pproxy-test-target --target i686-pc-windows-
 cargo test --workspace
 ```
 
-- **Unit tests** cover `pproxy-core` (protocol codecs, fake IP pool, routing, config/store, IPC), `pproxy-injector` (process cache, pipe client, engine, probe), `pproxy-hook` (address conversion, DNS decision matrix, UDP helpers, pipe server), and `pproxy-app` (icons/ICO, tray, config path, window sizing).
-- **End-to-end tests** (`crates/pproxy-testkit/tests/e2e.rs`) perform real `CreateRemoteThread + LoadLibraryW` injection into the test target against a real in-process mock SOCKS5/HTTP proxy: authenticated TCP + remote DNS, HTTP CONNECT, UDP (IP and domain), stop/resume without re-injecting, engine restart reattachment, WOW64 32-bit inject/toggle, remote DNS off, auto-inject once without re-enabling paused processes, profile probe, and proxy-failure policy tests (Block blocks and recovers, Direct falls back and returns to proxy, auth failures never fall back, UDP Block/Direct).
+- **Unit tests** cover `pproxy-core` (protocol codecs, fake IP pool, routing, config/store, IPC), `pproxy-injector` (process cache, pipe client, engine, probe), `pproxy-hook` (address conversion, DNS decision matrix, UDP helpers, pipe server), and `pproxy-app` (icons/ICO, tray, config path, window sizing, process grouping/filtering, rule-name validation).
+- **End-to-end tests** (`crates/pproxy-testkit/tests/e2e.rs`) perform real `CreateRemoteThread + LoadLibraryW` injection into the test target against a real in-process mock SOCKS5/HTTP proxy: authenticated TCP + remote DNS, HTTP CONNECT, UDP (IP and domain), stop/resume without re-injecting, engine restart reattachment, WOW64 32-bit inject/toggle, remote DNS off, a rule created before the target starts injecting once without re-enabling paused processes, profile probe, and proxy-failure policy tests (Block blocks and recovers, Direct falls back and returns to proxy, auth failures never fall back, UDP Block/Direct).
 
 Tests use unique temporary directories, loopback-only listeners, and `Drop` guards so no processes, files or firewall prompts are left behind. See [docs/TESTING.md](docs/TESTING.md).
 

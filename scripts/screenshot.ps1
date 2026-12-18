@@ -22,6 +22,7 @@ public class PProxyWin32 {
     [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr hWnd, ref POINT lpPoint);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
     [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, uint dx, uint dy, uint dwData, UIntPtr dwExtraInfo);
     [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
@@ -56,6 +57,8 @@ if ($handle -eq [IntPtr]::Zero) {
 }
 Start-Sleep -Milliseconds $WaitMs
 [PProxyWin32]::ShowWindow($handle, 9) | Out-Null
+# Keep the capture window above other apps so the screen grab always sees it.
+[PProxyWin32]::SetWindowPos($handle, [IntPtr](-1), 0, 0, 0, 0, 0x0003) | Out-Null
 [PProxyWin32]::SetForegroundWindow($handle) | Out-Null
 Start-Sleep -Milliseconds 400
 
@@ -94,7 +97,11 @@ foreach ($click in $Clicks) {
     Click-At ([int]($rect.Left + $w * $fx)) ([int]($rect.Top + $h * $fy))
 }
 # Give async UI work (probe, dialog transitions) time to settle before capture.
-# Move the cursor off the window so hover styles do not show in screenshots.
+# Move the cursor off the window so hover styles do not show in screenshots;
+# the synthetic move makes sure the hover state is cleared even when the
+# cursor was already parked at the corner.
+[PProxyWin32]::SetCursorPos(0, 0) | Out-Null
+[PProxyWin32]::mouse_event(0x0001, 1, 0, 0, [UIntPtr]::Zero)
 [PProxyWin32]::SetCursorPos(0, 0) | Out-Null
 Start-Sleep -Milliseconds 900
 
