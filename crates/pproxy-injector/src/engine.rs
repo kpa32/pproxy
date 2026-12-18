@@ -36,6 +36,9 @@ pub struct EngineOptions {
     /// or through `PPROXY_HOOK_DLL_X64` / `PPROXY_HOOK_DLL_X86`).
     pub hook_dll_x64: Option<PathBuf>,
     pub hook_dll_x86: Option<PathBuf>,
+    /// Explicit 32-bit address helper override (default: next to the exe or
+    /// `PPROXY_WOW64_HELPER`).
+    pub wow64_helper: Option<PathBuf>,
 }
 
 impl Default for EngineOptions {
@@ -49,6 +52,7 @@ impl Default for EngineOptions {
             probe_port: profile_test::DEFAULT_PROBE_PORT,
             hook_dll_x64: None,
             hook_dll_x86: None,
+            wow64_helper: None,
         }
     }
 }
@@ -142,6 +146,7 @@ struct EngineInner {
     config: Mutex<Config>,
     sessions: Mutex<HashMap<u32, Arc<Session>>>,
     logs: Mutex<LogRing>,
+    process_cache: Mutex<process::ProcessCache>,
     processes: Mutex<Vec<ProcessInfo>>,
     watcher_stop: AtomicBool,
     auto_attempts: Mutex<HashMap<u32, (String, Instant)>>,
@@ -175,6 +180,7 @@ impl Engine {
                 next_id: 1,
                 entries: VecDeque::new(),
             }),
+            process_cache: Mutex::new(process::ProcessCache::new()),
             processes: Mutex::new(Vec::new()),
             watcher_stop: AtomicBool::new(false),
             auto_attempts: Mutex::new(HashMap::new()),
@@ -444,7 +450,11 @@ impl EngineInner {
     }
 
     fn refresh_processes_cache(&self) -> Vec<ProcessInfo> {
-        let list = process::list_processes();
+        let list = self
+            .process_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .refresh();
         *self.processes.lock().unwrap_or_else(|e| e.into_inner()) = list.clone();
         list
     }
@@ -738,7 +748,11 @@ impl EngineInner {
             None => hook_dll_path(info.arch)?,
         };
 
-        let injection = match inject::inject_dll(pid, &dll_path) {
+        let injection = match inject::inject_dll_with_helper(
+            pid,
+            &dll_path,
+            self.options.wow64_helper.as_deref(),
+        ) {
             Ok(injection) => injection,
             Err(err) => {
                 let level = if auto {
@@ -807,7 +821,12 @@ impl EngineInner {
             });
         if let Err(err) = spawn_result {
             self.remove_session(pid, &session);
-            let _ = inject::eject_dll(pid, info.arch, &injection.dll_name);
+            let _ = inject::eject_dll_with_helper(
+                pid,
+                info.arch,
+                &injection.dll_name,
+                self.options.wow64_helper.as_deref(),
+            );
             return Err(EngineError::Pipe(format!("无法创建会话线程: {err}")));
         }
 
@@ -873,7 +892,12 @@ impl EngineInner {
                     format!("hook 未能在目标进程中启动: {err}"),
                 );
                 if process::is_process_alive(pid) {
-                    let _ = inject::eject_dll(pid, session.arch, &session.dll_name);
+                    let _ = inject::eject_dll_with_helper(
+                        pid,
+                        session.arch,
+                        &session.dll_name,
+                        self.options.wow64_helper.as_deref(),
+                    );
                 }
             }
         };
@@ -903,7 +927,12 @@ impl EngineInner {
             );
             self.remove_session(pid, &session);
             if process::is_process_alive(pid) {
-                let _ = inject::eject_dll(pid, session.arch, &session.dll_name);
+                let _ = inject::eject_dll_with_helper(
+                    pid,
+                    session.arch,
+                    &session.dll_name,
+                    self.options.wow64_helper.as_deref(),
+                );
             }
             return;
         }
@@ -990,7 +1019,12 @@ impl EngineInner {
                 thread::sleep(Duration::from_millis(20));
             }
             if process::module_base(pid, &session.dll_name).is_some() {
-                let _ = inject::eject_dll(pid, session.arch, &session.dll_name);
+                let _ = inject::eject_dll_with_helper(
+                    pid,
+                    session.arch,
+                    &session.dll_name,
+                    self.options.wow64_helper.as_deref(),
+                );
             }
         }
         if stopped_by_user {
@@ -1045,7 +1079,12 @@ impl EngineInner {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             if process::is_process_alive(pid) {
-                let _ = inject::eject_dll(pid, session.arch, &session.dll_name);
+                let _ = inject::eject_dll_with_helper(
+                    pid,
+                    session.arch,
+                    &session.dll_name,
+                    self.options.wow64_helper.as_deref(),
+                );
             }
             self.remove_session(pid, &session);
             self.push_log(
@@ -1088,7 +1127,7 @@ impl EngineInner {
             }
             for proc_info in processes
                 .iter()
-                .filter(|p| p.pid != current_pid && p.name_lower() == rule.process_name)
+                .filter(|p| p.pid != current_pid && p.name.eq_ignore_ascii_case(&rule.process_name))
             {
                 if live_sessions.contains(&proc_info.pid) {
                     continue;

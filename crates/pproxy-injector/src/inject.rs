@@ -2,6 +2,7 @@
 //! `LoadLibraryW` / `FreeLibrary`.
 
 use std::ffi::c_void;
+use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Mutex;
@@ -16,7 +17,7 @@ use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAllocEx, VirtualFreeEx,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateRemoteThread, GetExitCodeThread, LPTHREAD_START_ROUTINE, OpenProcess,
+    CREATE_NO_WINDOW, CreateRemoteThread, GetExitCodeThread, LPTHREAD_START_ROUTINE, OpenProcess,
     PROCESS_CREATE_THREAD, PROCESS_QUERY_INFORMATION, PROCESS_VM_OPERATION, PROCESS_VM_READ,
     PROCESS_VM_WRITE, WaitForSingleObject,
 };
@@ -79,6 +80,15 @@ static WOW64_APIS: Mutex<Option<RemoteApis>> = Mutex::new(None);
 /// every process of that architecture). For 32-bit WOW64 targets a tiny x86
 /// helper reports its own addresses once per boot.
 pub fn resolve_remote_apis(arch: Arch) -> Result<RemoteApis, InjectError> {
+    resolve_remote_apis_with(arch, None)
+}
+
+/// Like [`resolve_remote_apis`], with an optional explicit WOW64 helper path
+/// (used by tests and embedders that ship the helper elsewhere).
+pub fn resolve_remote_apis_with(
+    arch: Arch,
+    wow64_helper: Option<&Path>,
+) -> Result<RemoteApis, InjectError> {
     if arch == Arch::host() {
         let kernel32 = unsafe { GetModuleHandleW(to_wide("kernel32.dll").as_ptr()) };
         if kernel32.is_null() {
@@ -100,18 +110,28 @@ pub fn resolve_remote_apis(arch: Arch) -> Result<RemoteApis, InjectError> {
 
     // Cross-architecture (WOW64): query the 32-bit helper, cached per boot.
     let mut cache = WOW64_APIS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(apis) = *cache {
+    if wow64_helper.is_none()
+        && let Some(apis) = *cache
+    {
         return Ok(apis);
     }
-    let helper = wow64_helper_path()?;
+    let helper = match wow64_helper {
+        Some(path) => path.to_path_buf(),
+        None => wow64_helper_path()?,
+    };
     let apis = run_wow64_helper(&helper)?;
-    *cache = Some(apis);
+    if wow64_helper.is_none() {
+        *cache = Some(apis);
+    }
     Ok(apis)
 }
 
 /// Run the 32-bit helper executable and parse its reported addresses.
 pub fn run_wow64_helper(helper: &Path) -> Result<RemoteApis, InjectError> {
+    // The helper is a console-subsystem binary; hide it so spawning it from the
+    // GUI app never flashes a console window.
     let output = Command::new(helper)
+        .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|err| InjectError::Wow64Helper(format!("无法启动 {}: {err}", helper.display())))?;
     if !output.status.success() {
@@ -168,6 +188,15 @@ impl Drop for HandleGuard {
 
 /// Inject `dll_path` into the process `pid`. Returns the remote module base.
 pub fn inject_dll(pid: u32, dll_path: &Path) -> Result<Injection, InjectError> {
+    inject_dll_with_helper(pid, dll_path, None)
+}
+
+/// Like [`inject_dll`], with an optional explicit WOW64 helper executable.
+pub fn inject_dll_with_helper(
+    pid: u32,
+    dll_path: &Path,
+    wow64_helper: Option<&Path>,
+) -> Result<Injection, InjectError> {
     if pid == current_pid() {
         return Err(InjectError::SelfInject);
     }
@@ -183,7 +212,7 @@ pub fn inject_dll(pid: u32, dll_path: &Path) -> Result<Injection, InjectError> {
     if !canonical.is_file() {
         return Err(InjectError::DllNotFound(canonical.display().to_string()));
     }
-    let apis = resolve_remote_apis(arch)?;
+    let apis = resolve_remote_apis_with(arch, wow64_helper)?;
 
     let access = PROCESS_CREATE_THREAD
         | PROCESS_VM_OPERATION
@@ -311,10 +340,20 @@ pub fn inject_dll(pid: u32, dll_path: &Path) -> Result<Injection, InjectError> {
 /// Eject a previously injected hook DLL by calling `FreeLibrary` in the target
 /// process. Returns `Ok(false)` when the module is not loaded.
 pub fn eject_dll(pid: u32, arch: Arch, dll_name: &str) -> Result<bool, InjectError> {
+    eject_dll_with_helper(pid, arch, dll_name, None)
+}
+
+/// Like [`eject_dll`], with an optional explicit WOW64 helper executable.
+pub fn eject_dll_with_helper(
+    pid: u32,
+    arch: Arch,
+    dll_name: &str,
+    wow64_helper: Option<&Path>,
+) -> Result<bool, InjectError> {
     let Some(base) = module_base(pid, dll_name) else {
         return Ok(false);
     };
-    let apis = resolve_remote_apis(arch)?;
+    let apis = resolve_remote_apis_with(arch, wow64_helper)?;
     let access = PROCESS_CREATE_THREAD
         | PROCESS_VM_OPERATION
         | PROCESS_VM_WRITE

@@ -64,9 +64,9 @@ PProxy 由 6 个 crate 组成，职责边界清晰，纯逻辑与 Windows API �
 
 ### 3.1 注入
 
-`inject_dll(pid, dll_path)`：
+`inject_dll(pid, dll_path)`（以及可显式指定 WOW64 辅助程序路径的 `inject_dll_with_helper`）：
 1. 校验非自身进程；`IsWow64Process2` 判断目标架构
-2. 解析目标内 `kernel32!LoadLibraryW` / `FreeLibrary` 地址：同架构直接取本进程导出（KnownDLL 在同架构所有进程中映射地址一致）；WOW64 目标运行 32 位 `pproxy-wow64.exe` 解析并缓存
+2. 解析目标内 `kernel32!LoadLibraryW` / `FreeLibrary` 地址：同架构直接取本进程导出（KnownDLL 在同架构所有进程中映射地址一致）；WOW64 目标运行 32 位 `pproxy-wow64.exe` 解析并缓存（子进程以 `CREATE_NO_WINDOW` 启动，避免控制台闪现）
 3. `OpenProcess` → `VirtualAllocEx` + `WriteProcessMemory` 写入 DLL 路径 → `CreateRemoteThread(LoadLibraryW)` → 等待 15s → 检查退出码与模块快照验证加载成功 → 释放远程内存
 
 `eject_dll(pid, arch, dll_name)`：同法在目标内调用 `FreeLibrary`，等待模块从快照消失。
@@ -107,7 +107,7 @@ PProxy 由 6 个 crate 组成，职责边界清晰，纯逻辑与 Windows API �
 
 ## 4. 配置与持久化
 
-- 路径：`%APPDATA%\PProxy\config.json`（可用 `PPROXY_CONFIG_PATH` 覆盖）
+- 路径优先级：`PPROXY_CONFIG_PATH` 环境变量 > 程序目录存在 `portable.txt`（绿色便携版标记）时的 `config.json` > 默认 `%APPDATA%\PProxy\config.json`
 - JSON 文档：`profiles`（出口档案）、`default_profile_id`、`rules`（进程名 → 出口 + 自动注入）、`settings`（主题、远程 DNS、UDP、局域网绕过、自动注入开关）
 - 写入采用同目录 `.json.new` + `sync_all` + 原子 `rename`；读取容忍 UTF-8 BOM，拒绝高于当前 schema 的版本，损坏文件回退默认配置并在日志页报错
 - 手动注入或自动注入成功后自动 upsert 规则（保留已有规则的 `auto_inject` 标志；新规则继承全局 `auto_inject` 设置）
@@ -115,7 +115,10 @@ PProxy 由 6 个 crate 组成，职责边界清晰，纯逻辑与 Windows API �
 ## 5. 桌面界面
 
 - 单实体 `PProxyApp`（`crates/pproxy-app/src/app.rs`），页面渲染拆分在 `pages/` 下
-- 每 350ms 轮询引擎快照（进程缓存、会话、日志增量、配置），仅在变化时 `cx.notify()`
+- 每 350ms 轮询引擎快照（进程缓存、会话、日志增量、配置），仅在变化时 `cx.notify()`；启动后首次快照期间以 40ms / 80ms 快速轮询
+- **进程列表性能**：使用 `uniform_list` 虚拟化，只构建和布局可见行（约 8–15 行），不再为全部进程创建 GPUI 元素；搜索 / 筛选结果缓存在 `filtered_processes`，仅在输入、进程或会话变化时重算；渲染行时复用快照数据，不重复克隆整张列表
+- **进程扫描**：`Engine` 持有可复用的 `ProcessCache`，每秒刷新时只对新增 PID 调用 `OpenProcess` / `QueryFullProcessImageNameW` / `IsWow64Process2`，同名存活 PID 直接复用 path / arch；路径查询默认使用栈上 2 KiB 缓冲区，超长路径才回退 64 KiB 堆缓冲
+- 可执行文件为 GUI 子系统（`#![cfg_attr(not(test), windows_subsystem = "windows")]`），启动不弹出控制台窗口；应用图标与版本信息由 `build.rs` 通过 `embed-resource` 嵌入（`assets/pproxy.ico` 由 `cargo run -p pproxy-app --example gen_icon` 生成）
 - 耗时操作（注入、停止、出口探针、配置写入）通过 `cx.spawn_in` + `cx.background_spawn` 在后台执行，完成后回到 UI 线程更新状态并弹出通知
 - 主题：`Palette` 在每个页面渲染前从当前 GPUI 主题拷贝颜色，避免闭包借用冲突；跟随系统时通过 `observe_window_appearance` 自动切换
 - 图标使用 `gpui-kit-assets` 默认打包图标集
@@ -133,4 +136,16 @@ pproxy-testkit/tests/e2e.rs
   └─ pp proxy-injector::Engine       真实 inject_dll → 管道握手 → Hook 工作
 ```
 
-每个测试独立临时配置目录，`TargetProcess` / `TempDir` / `MockProxy` 的 `Drop` 负责杀进程、删目录、停线程；靶机本身在收到 EOF 时退出。详细用例见 [TESTING.md](TESTING.md)。
+每个测试独立临时配置目录，`TargetProcess` / `TempDir` / `MockProxy` 的 `Drop` 负责杀进程、删目录、停线程；靶机本身在收到 EOF 时退出。端到端套件同时覆盖 x64 与 32 位 WOW64 靶机（后者需先交叉编译 x86 Hook DLL、WOW64 辅助程序和 x86 靶机）。详细用例见 [TESTING.md](TESTING.md)。
+
+## 7. 发布产物
+
+`Release` 工作流在推送 `v*` 标签（或手动 `workflow_dispatch`）时构建并上传三种产物：
+
+| 产物 | 脚本 | 工具 |
+| --- | --- | --- |
+| `PProxy-<version>-windows-x64-portable.zip` | `scripts/build-dist.ps1` | 无（PowerShell `Compress-Archive`） |
+| `PProxy-<version>-windows-x64-setup.exe` | `scripts/build-installer.ps1` + `packaging/inno/pproxy.iss` | Inno Setup 6 |
+| `PProxy-<version>-windows-x64.msi` | `scripts/build-msi.ps1` + `packaging/wix/pproxy.wxs` | WiX Toolset v5（`dotnet tool`） |
+
+安装包按当前用户安装到 `%LOCALAPPDATA%\Programs\PProxy`（Inno Setup 与 MSI 的 `Scope="perUser"` 一致），创建开始菜单快捷方式（EXE 安装包提供可选桌面快捷方式），卸载不会删除 `%APPDATA%\PProxy` 中的用户配置。便携版 zip 内包含 `portable.txt`，使应用使用同目录 `config.json`。

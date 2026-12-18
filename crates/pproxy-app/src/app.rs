@@ -99,6 +99,11 @@ pub struct PProxyApp {
     pub nav: NavPage,
     pub config: Config,
     pub processes: Vec<ProcessInfo>,
+    /// Cached result of filtering `processes` by search text / proxied-only
+    /// toggle, rebuilt lazily when its inputs change.
+    pub filtered_processes: Vec<ProcessInfo>,
+    pub process_view_dirty: bool,
+    pub process_scroll: UniformListScrollHandle,
     pub sessions: Vec<SessionInfo>,
     pub injecting: HashSet<u32>,
     pub process_search: Entity<InputState>,
@@ -119,7 +124,9 @@ impl PProxyApp {
     pub fn new(engine: Arc<Engine>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let config = engine.config();
         apply_theme(config.settings.theme, Some(window), cx);
-        let _ = engine.refresh_processes();
+        // The engine's watcher scans processes in the background immediately;
+        // read its current snapshot without blocking window creation on a
+        // synchronous Toolhelp scan.
         let processes = engine.processes();
         let sessions = engine.sessions();
         let initial = engine.logs_since(0);
@@ -131,8 +138,10 @@ impl PProxyApp {
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.subscribe(
             &process_search,
-            |_this, _input, event: &InputEvent, cx| {
+            |this, _input, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
+                    this.process_view_dirty = true;
+                    this.process_scroll.scroll_to_item(0, ScrollStrategy::Top);
                     cx.notify();
                 }
             },
@@ -145,12 +154,19 @@ impl PProxyApp {
         }));
 
         cx.spawn(async move |this, cx| {
+            // Poll quickly while the first process snapshot is being filled in,
+            // then settle into a low-frequency refresh.
+            let mut delay_ms = 40;
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(350))
+                    .timer(Duration::from_millis(delay_ms))
                     .await;
-                if this.update(cx, |app, cx| app.tick(cx)).is_err() {
-                    break;
+                match this.update(cx, |app, cx| {
+                    app.tick(cx);
+                    if app.processes.is_empty() { 80 } else { 350 }
+                }) {
+                    Ok(next) => delay_ms = next,
+                    Err(_) => break,
                 }
             }
         })
@@ -197,6 +213,9 @@ impl PProxyApp {
             nav: NavPage::Processes,
             config,
             processes,
+            filtered_processes: Vec::new(),
+            process_view_dirty: true,
+            process_scroll: UniformListScrollHandle::new(),
             sessions,
             injecting: HashSet::new(),
             process_search,
@@ -271,6 +290,9 @@ impl PProxyApp {
                     app.icon_failed.insert(key);
                 }
                 cx.notify();
+                // Keep extracting the next batch immediately instead of
+                // waiting for the next polling tick.
+                app.queue_icons(cx);
             });
         })
         .detach();
@@ -290,16 +312,19 @@ impl PProxyApp {
         let processes = self.engine.processes();
         if processes != self.processes {
             self.processes = processes;
+            self.process_view_dirty = true;
             changed = true;
         }
         let sessions = self.engine.sessions();
         if sessions != self.sessions {
             self.sessions = sessions;
+            self.process_view_dirty = true;
             changed = true;
         }
         let config = self.engine.config();
         if config != self.config {
             self.config = config;
+            self.process_view_dirty = true;
             changed = true;
         }
         if !self.logs.paused {
@@ -324,6 +349,42 @@ impl PProxyApp {
 
     pub fn session_for(&self, pid: u32) -> Option<&SessionInfo> {
         self.sessions.iter().find(|s| s.pid == pid)
+    }
+
+    /// Recompute the filtered process list from the current search text and
+    /// proxied-only toggle. The result is cached until one of the inputs
+    /// changes so rendering never re-filters on every frame.
+    pub fn rebuild_process_view(&mut self, cx: &mut Context<Self>) {
+        let query = self.process_search.read(cx).value().trim().to_lowercase();
+        let filter_proxied = self.filter_proxied;
+        let matches = |proc_info: &ProcessInfo, sessions: &[SessionInfo]| {
+            if filter_proxied && !sessions.iter().any(|s| s.pid == proc_info.pid) {
+                return false;
+            }
+            if query.is_empty() {
+                return true;
+            }
+            proc_info.name.to_lowercase().contains(&query)
+                || proc_info.pid.to_string().contains(&query)
+                || proc_info
+                    .path
+                    .as_deref()
+                    .map(|path| path.to_lowercase().contains(&query))
+                    .unwrap_or(false)
+        };
+        let filtered = self
+            .processes
+            .iter()
+            .filter(|proc_info| matches(proc_info, &self.sessions))
+            .cloned()
+            .collect();
+        self.filtered_processes = filtered;
+        self.process_view_dirty = false;
+    }
+
+    /// Reset the process list scroll position (used when the filter changes).
+    pub fn scroll_process_list_top(&mut self) {
+        self.process_scroll.scroll_to_item(0, ScrollStrategy::Top);
     }
 
     pub fn resolve_profile_for(&self, process_name: &str) -> Option<ProxyProfile> {
@@ -956,7 +1017,7 @@ impl PProxyApp {
             )
     }
 
-    fn render_page(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn render_page(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         match self.nav {
             NavPage::Processes => self.render_processes(p, cx).into_any_element(),
             NavPage::Proxies => self.render_proxies(p, cx).into_any_element(),

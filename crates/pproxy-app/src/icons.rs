@@ -196,6 +196,50 @@ pub fn create_brand_icon() -> Option<HICON> {
     unsafe { rgba_to_hicon(w, h, &rgba) }
 }
 
+/// Renders the brand icon at `size` and encodes it as PNG.
+#[allow(dead_code)] // used by the icon generator example and tests
+pub fn brand_png(size: u32) -> Option<Vec<u8>> {
+    let (w, h, rgba) = render_brand_rgba(size);
+    encode_png(w, h, &rgba)
+}
+
+/// Encodes the brand icon as a multi-resolution `.ico` file (PNG entries),
+/// used for the executable resource and Windows installers.
+#[allow(dead_code)] // used by the icon generator example and tests
+pub fn brand_ico_bytes(sizes: &[u32]) -> Option<Vec<u8>> {
+    if sizes.is_empty() || sizes.len() > u16::MAX as usize {
+        return None;
+    }
+    let mut images = Vec::with_capacity(sizes.len());
+    for &size in sizes {
+        if !(1..=256).contains(&size) {
+            return None;
+        }
+        images.push((size, brand_png(size)?));
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(&0u16.to_le_bytes()); // reserved
+    out.extend_from_slice(&1u16.to_le_bytes()); // type: icon
+    out.extend_from_slice(&(images.len() as u16).to_le_bytes());
+    let mut offset = 6 + 16 * images.len();
+    for (size, png) in &images {
+        let dim = if *size >= 256 { 0 } else { *size as u8 };
+        out.push(dim);
+        out.push(dim);
+        out.push(0); // palette size
+        out.push(0); // reserved
+        out.extend_from_slice(&1u16.to_le_bytes()); // planes
+        out.extend_from_slice(&32u16.to_le_bytes()); // bits per pixel
+        out.extend_from_slice(&(png.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(offset as u32).to_le_bytes());
+        offset += png.len();
+    }
+    for (_, png) in images {
+        out.extend_from_slice(&png);
+    }
+    Some(out)
+}
+
 /// Renders the 32px brand icon at 4x supersampling and downsamples to RGBA.
 fn render_brand_rgba(size: u32) -> (u32, u32, Vec<u8>) {
     const SS: u32 = 4;
@@ -333,6 +377,26 @@ mod tests {
         let icon = create_brand_icon().expect("brand icon");
         assert!(!icon.is_null());
         unsafe { DestroyIcon(icon) };
+    }
+
+    #[test]
+    fn brand_ico_contains_requested_sizes_and_png_payloads() {
+        let sizes = [16u32, 32, 48, 256];
+        let ico = brand_ico_bytes(&sizes).expect("brand ico");
+        assert_eq!(&ico[..4], &[0, 0, 1, 0]);
+        assert_eq!(u16::from_le_bytes([ico[4], ico[5]]), sizes.len() as u16);
+        for (i, size) in sizes.iter().enumerate() {
+            let entry = &ico[6 + i * 16..6 + (i + 1) * 16];
+            let expected = if *size >= 256 { 0 } else { *size as u8 };
+            assert_eq!(entry[0], expected);
+            assert_eq!(entry[1], expected);
+            let len = u32::from_le_bytes(entry[8..12].try_into().unwrap()) as usize;
+            let offset = u32::from_le_bytes(entry[12..16].try_into().unwrap()) as usize;
+            assert_eq!(&ico[offset..offset + 8], b"\x89PNG\r\n\x1a\n");
+            assert!(offset + len <= ico.len());
+        }
+        assert!(brand_ico_bytes(&[]).is_none());
+        assert!(brand_ico_bytes(&[512]).is_none());
     }
 
     #[test]

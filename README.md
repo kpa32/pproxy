@@ -6,7 +6,7 @@
 
 ## 功能
 
-- **按进程代理**：进程列表实时刷新，选择出口后一键「代理」/「停止」；支持搜索（进程名 / PID / 路径）与「仅已代理」筛选
+- **按进程代理**：进程列表实时刷新，选择出口后一键「代理」/「停止」；支持搜索（进程名 / PID / 路径）与「仅已代理」筛选；列表采用虚拟化渲染（仅绘制可见行）并缓存进程快照，进程再多也能流畅滚动
 - **出口配置**：多个可复用的出口档案，支持 **SOCKS5**（无认证 / 用户名密码认证）与 **HTTP CONNECT**（Basic 认证），支持在线测试连通性与延迟
 - **TCP**：Hook `connect` / `WSAConnect` / `WSAConnectByNameA/W` / `WSAConnectByList` / `ConnectEx`，连接建立时完成代理握手
 - **DNS**：Hook `getaddrinfo` / `GetAddrInfoW`（以及对应的 `freeaddrinfo` / `FreeAddrInfoW`），返回 `198.18.0.0/15` 假 IP，由代理解析域名（SOCKS5 域名请求 / HTTP CONNECT），本地不发起 DNS 查询，避免 DNS 泄露；假 IP 在 `connect` / `sendto` 时还原为域名
@@ -56,6 +56,18 @@
 
 ## 快速开始
 
+### 下载安装
+
+从 [GitHub Releases](https://github.com/kpa32/pproxy/releases) 下载任一版本：
+
+| 产物 | 说明 |
+| --- | --- |
+| `PProxy-<version>-windows-x64-portable.zip` | **绿色便携版**：解压即用；目录内含 `portable.txt`，配置保存在同目录 `config.json`，不写注册表与 `%APPDATA%` |
+| `PProxy-<version>-windows-x64-setup.exe` | **EXE 安装包**（Inno Setup）：按当前用户安装到 `%LOCALAPPDATA%\Programs\PProxy`，创建开始菜单 / 可选桌面快捷方式 |
+| `PProxy-<version>-windows-x64.msi` | **MSI 安装包**（WiX Toolset v5）：当前用户安装，支持标准静默部署与卸载 |
+
+MSI / EXE 卸载时不会删除用户配置（`%APPDATA%\PProxy\config.json`），需要彻底清理时手动删除该目录即可。
+
 ### 从源码构建
 
 要求：Windows 10/11 x64、Rust stable（MSVC 工具链）、Visual Studio Build Tools（MSVC + Windows SDK）。
@@ -63,18 +75,29 @@
 ```powershell
 # 构建全部组件（pproxy.exe、pproxy_hook.dll 等）
 cargo build --release --workspace
-# 打包发布目录 + zip（自动交叉编译 32 位 Hook DLL 与 WOW64 地址辅助程序）
+# 打包便携版（自动交叉编译 32 位 Hook DLL 与 WOW64 地址辅助程序）
 powershell -ExecutionPolicy Bypass -File scripts/build-dist.ps1
 ```
 
-打包产物位于 `dist/PProxy-<version>-windows-x64.zip`，解压后目录结构：
+生成安装包（需相应工具）：
+
+```powershell
+# MSI（需要 dotnet tool install --global wix --version 5.0.2）
+powershell -ExecutionPolicy Bypass -File scripts/build-msi.ps1
+# EXE 安装包（需要 Inno Setup 6，ISCC.exe 在 PATH 或默认安装目录）
+powershell -ExecutionPolicy Bypass -File scripts/build-installer.ps1
+```
+
+全部产物输出到 `dist/`。便携版 zip 解压后目录结构：
 
 ```
-PProxy/
+PProxy-<version>/
 ├─ pproxy.exe               # 桌面程序
 ├─ pproxy_hook_x64.dll      # 64 位注入 Hook
 ├─ pproxy_hook_x86.dll      # 32 位注入 Hook（WOW64 目标）
-└─ pproxy-wow64.exe         # 32 位 LoadLibrary/FreeLibrary 地址探测辅助程序
+├─ pproxy-wow64.exe         # 32 位 LoadLibrary/FreeLibrary 地址探测辅助程序
+├─ portable.txt             # 便携模式标记（存在时配置存到同目录 config.json）
+├─ README.md / LICENSE / CHANGELOG.md
 ```
 
 开发模式直接运行：
@@ -83,7 +106,7 @@ PProxy/
 cargo run -p pproxy-app
 ```
 
-可用环境变量 `PPROXY_CONFIG_PATH` 指定配置文件路径（便携模式）。
+配置路径优先级：环境变量 `PPROXY_CONFIG_PATH` > 程序目录存在 `portable.txt` 时的 `config.json` > 默认 `%APPDATA%\PProxy\config.json`。
 
 ### 使用步骤
 
@@ -103,19 +126,26 @@ pproxy/
 │  ├─ pproxy-app/        # GPUI 桌面界面（进程 / 出口 / 日志 / 设置）
 │  ├─ pproxy-wow64/      # 32 位辅助程序：回传 LoadLibraryW / FreeLibrary 地址
 │  └─ pproxy-testkit/    # 测试支持：mock SOCKS5/HTTP 代理、靶机、进程 & 临时目录守卫
+├─ packaging/            # MSI（WiX）与 EXE 安装包（Inno Setup）脚本
 ├─ docs/                 # 架构说明、测试说明、截图
-├─ scripts/              # 打包脚本、界面截图脚本
+├─ scripts/              # 便携版 / MSI / EXE 打包脚本、界面截图脚本
 └─ .github/workflows/    # CI（fmt / clippy / build / test）与 Release
 ```
 
 ## 测试
 
+首次运行端到端测试前需先构建 64 位与 32 位测试组件：
+
 ```powershell
+cargo build --workspace
+cargo build -p pproxy-hook --target i686-pc-windows-msvc
+cargo build -p pproxy-wow64 --target i686-pc-windows-msvc
+cargo build -p pproxy-testkit --bin pproxy-test-target --target i686-pc-windows-msvc
 cargo test --workspace
 ```
 
-- **单元测试**：`pproxy-core`（协议编解码、假 IP、绕过规则、配置存储）、`pproxy-injector`（进程枚举、管道、引擎、探针）、`pproxy-hook`（地址转换、DNS 决策、UDP 解析等）
-- **端到端测试**：`pproxy-testkit/tests/e2e.rs` 真实注入 `pproxy-test-target` 靶机进程，通过内置 mock SOCKS5 / HTTP 代理验证：带认证 TCP + 远程 DNS、HTTP CONNECT、UDP（IP 字面量与域名）、停止后卸载 DLL 恢复直连、关闭远程 DNS 走本地解析、自动注入规则、出口连通性探针
+- **单元测试**：`pproxy-core`（协议编解码、假 IP、绕过规则、配置存储）、`pproxy-injector`（进程枚举与缓存、管道、引擎、探针）、`pproxy-hook`（地址转换、DNS 决策、UDP 解析等）、`pproxy-app`（图标提取与 ICO 生成、托盘、配置路径解析）
+- **端到端测试**：`pproxy-testkit/tests/e2e.rs` 真实注入 `pproxy-test-target` 靶机进程，通过内置 mock SOCKS5 / HTTP 代理验证：带认证 TCP + 远程 DNS、HTTP CONNECT、UDP（IP 字面量与域名）、停止后卸载 DLL 恢复直连、关闭远程 DNS 走本地解析、自动注入规则、出口连通性探针，以及 **32 位 WOW64 靶机的注入、代理与卸载**
 
 详见 [docs/TESTING.md](docs/TESTING.md)。测试使用唯一临时目录并注册 Drop 守卫，异常退出也会清理子进程与临时文件。
 

@@ -61,6 +61,80 @@ pub fn hook_dll_path_for_tests() -> PathBuf {
     );
 }
 
+/// Cargo profile output directory (e.g. `<target>/debug`).
+///
+/// Cargo may place test binaries either in `target/<profile>/deps/` or in
+/// nested build-script output directories, so walk ancestors and pick the
+/// first `debug` / `release` component.
+fn profile_dir_for_tests() -> PathBuf {
+    let exe = std::env::current_exe().expect("current exe path");
+    for ancestor in exe.ancestors().skip(1) {
+        if matches!(
+            ancestor.file_name().and_then(|name| name.to_str()),
+            Some("debug" | "release")
+        ) {
+            return ancestor.to_path_buf();
+        }
+    }
+    panic!(
+        "无法定位 Cargo profile 输出目录 (当前测试程序: {})",
+        exe.display()
+    );
+}
+
+/// Locate a 32-bit (i686-pc-windows-msvc) test artifact, either from an
+/// environment override or from Cargo's cross-target output directory.
+fn x86_artifact_for_tests(env_key: &str, file_name: &str, hint: &str) -> PathBuf {
+    if let Some(value) = std::env::var_os(env_key) {
+        let path = PathBuf::from(value);
+        if path.is_file() {
+            return path;
+        }
+    }
+    let profile_dir = profile_dir_for_tests();
+    let profile_name = profile_dir
+        .file_name()
+        .expect("profile dir name")
+        .to_string_lossy()
+        .into_owned();
+    let target_dir = profile_dir.parent().expect("target directory");
+    let candidate = target_dir
+        .join("i686-pc-windows-msvc")
+        .join(&profile_name)
+        .join(file_name);
+    if candidate.is_file() {
+        return candidate;
+    }
+    panic!(
+        "找不到 32 位测试组件 {file_name}\n请先运行: {hint}\n期望路径: {} (或设置环境变量 {env_key})",
+        candidate.display()
+    );
+}
+
+pub fn x86_hook_dll_path_for_tests() -> PathBuf {
+    x86_artifact_for_tests(
+        "PPROXY_HOOK_DLL_X86",
+        "pproxy_hook.dll",
+        "cargo build -p pproxy-hook --target i686-pc-windows-msvc",
+    )
+}
+
+pub fn x86_wow64_helper_path_for_tests() -> PathBuf {
+    x86_artifact_for_tests(
+        "PPROXY_WOW64_HELPER",
+        "pproxy-wow64.exe",
+        "cargo build -p pproxy-wow64 --target i686-pc-windows-msvc",
+    )
+}
+
+pub fn x86_test_target_path() -> PathBuf {
+    x86_artifact_for_tests(
+        "PPROXY_TEST_TARGET_X86",
+        "pproxy-test-target.exe",
+        "cargo build -p pproxy-testkit --bin pproxy-test-target --target i686-pc-windows-msvc",
+    )
+}
+
 /// Poll `cond` until it returns true or `timeout` elapses.
 pub fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + timeout;

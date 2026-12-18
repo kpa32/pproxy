@@ -13,7 +13,7 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-repository = "https://github.com/pproxy-rs/pproxy"
+repository = "https://github.com/kpa32/pproxy"
 
 [workspace.dependencies]
 base64 = "0.22"

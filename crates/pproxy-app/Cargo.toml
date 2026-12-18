@@ -9,6 +9,9 @@ repository.workspace = true
 name = "pproxy"
 path = "src/main.rs"
 
+[build-dependencies]
+embed-resource = "3"
+
 [dependencies]
 gpui-kit.workspace = true
 pproxy-core = { path = "../pproxy-core" }

@@ -1,15 +1,20 @@
 //! End-to-end tests: real DLL injection into the `pproxy-test-target`
 //! process, real socket traffic through the in-process mock upstream proxy.
 //!
-//! Prerequisite: the hook DLL must be built first (`cargo build --workspace`).
+//! Prerequisites: the hook DLL must be built first (`cargo build --workspace`),
+//! and for the WOW64 test the 32-bit hook DLL, WOW64 helper and test target
+//! must be built as well (see docs/TESTING.md).
 
 use std::path::Path;
 use std::time::Duration;
 
 use pproxy_core::{ProxyProfile, ProxyProtocol};
-use pproxy_injector::process::module_base;
+use pproxy_injector::process::{Arch, module_base, process_info};
 use pproxy_injector::{Engine, EngineOptions, SessionState};
-use pproxy_testkit::harness::{TargetProcess, TempDir, hook_dll_path_for_tests, wait_until};
+use pproxy_testkit::harness::{
+    TargetProcess, TempDir, hook_dll_path_for_tests, wait_until, x86_hook_dll_path_for_tests,
+    x86_test_target_path, x86_wow64_helper_path_for_tests,
+};
 use pproxy_testkit::mock_proxy::{MockConfig, MockProxy, ProxyEvent};
 
 const READY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -323,6 +328,90 @@ fn stop_process_unhooks_and_unloads_dll() {
     let status = target.wait_exit(Duration::from_secs(5)).unwrap();
     assert!(status.success());
 
+    let connects = mock
+        .events()
+        .into_iter()
+        .filter(|e| matches!(e, ProxyEvent::Socks5Connect { .. }))
+        .count();
+    assert_eq!(connects, 1, "only the first operation may reach the proxy");
+}
+
+/// 32-bit (WOW64) target: resolves the 32-bit kernel32 exports through the
+/// helper, injects the x86 hook DLL, proxies traffic, then gracefully unloads
+/// the DLL on stop via the 32-bit `FreeLibrary` address.
+#[test]
+fn wow64_x86_target_injects_proxies_and_unloads() {
+    let dir = TempDir::new("wow64");
+    let mock = MockProxy::start(MockConfig::default()).unwrap();
+    let engine = Engine::new(EngineOptions {
+        config_path: dir.0.join("config.json"),
+        enable_watcher: false,
+        watcher_interval: Duration::from_millis(150),
+        handshake_timeout: Duration::from_secs(10),
+        hook_dll_x64: Some(hook_dll_path_for_tests()),
+        hook_dll_x86: Some(x86_hook_dll_path_for_tests()),
+        wow64_helper: Some(x86_wow64_helper_path_for_tests()),
+        ..Default::default()
+    });
+    let profile_id = add_socks5(&engine, &mock, "", "");
+
+    let mut target = TargetProcess::spawn(
+        &x86_test_target_path(),
+        &[
+            "two",
+            "tcp",
+            "wow64-first.invalid",
+            "9001",
+            "wow64-second.invalid",
+            "9002",
+        ],
+    )
+    .unwrap();
+    target.expect_line(READY_TIMEOUT, "READY").unwrap();
+    let info = process_info(target.pid()).expect("x86 target process info");
+    assert_eq!(info.arch, Arch::X86, "test target must be 32-bit");
+
+    engine.inject_process(target.pid(), &profile_id).unwrap();
+    wait_active(&engine, target.pid()).unwrap();
+    assert!(
+        module_base(target.pid(), HOOK_MODULE).is_some(),
+        "x86 hook DLL should be loaded into the WOW64 target"
+    );
+
+    target.send_line("go").unwrap();
+    let result1 = match target.next_line(RESULT_TIMEOUT) {
+        Ok(line) => line,
+        Err(err) => panic!("{err}\nlogs:\n{:#?}", engine.logs_since(0)),
+    };
+    assert!(
+        result1.starts_with("RESULT1 OK"),
+        "unexpected result1: {result1}\nlogs:\n{:#?}",
+        engine.logs_since(0)
+    );
+    target.expect_line(READY_TIMEOUT, "READY2").unwrap();
+
+    engine.stop_process(target.pid()).unwrap();
+    assert!(
+        module_base(target.pid(), HOOK_MODULE).is_none(),
+        "x86 hook DLL should be unloaded after stop_process"
+    );
+
+    target.send_line("go").unwrap();
+    let result2 = target.next_line(RESULT_TIMEOUT).unwrap();
+    assert!(
+        result2.starts_with("RESULT2 FAIL"),
+        "expected failure after unhook, got: {result2}"
+    );
+    let status = target.wait_exit(Duration::from_secs(5)).unwrap();
+    assert!(status.success());
+    assert!(
+        mock.events().iter().any(|e| matches!(
+            e,
+            ProxyEvent::Socks5Connect { target } if target == "wow64-first.invalid:9001"
+        )),
+        "events: {:?}",
+        mock.events()
+    );
     let connects = mock
         .events()
         .into_iter()

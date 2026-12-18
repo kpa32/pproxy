@@ -36,10 +36,11 @@ jobs:
       - name: Build workspace (incl. hook DLL)
         run: cargo build --workspace
 
-      - name: Unit & end-to-end tests
-        run: cargo test --workspace
-
-      - name: Build 32-bit hook DLL and WOW64 helper
+      - name: Build 32-bit hook DLL, WOW64 helper and x86 test target
         run: |
           cargo build -p pproxy-hook --target i686-pc-windows-msvc
           cargo build -p pproxy-wow64 --target i686-pc-windows-msvc
+          cargo build -p pproxy-testkit --bin pproxy-test-target --target i686-pc-windows-msvc
+
+      - name: Unit & end-to-end tests
+        run: cargo test --workspace

@@ -1,5 +1,6 @@
 //! Process enumeration and inspection via Toolhelp32 snapshots.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use windows_sys::Win32::Foundation::{
@@ -69,43 +70,76 @@ impl Drop for OwnedHandle {
     }
 }
 
+/// Reusable process snapshot cache. A process's image path and architecture
+/// never change while its PID is alive, so periodic scans only inspect PIDs
+/// that are new since the previous call (avoiding hundreds of `OpenProcess` +
+/// image queries every second).
+pub struct ProcessCache {
+    entries: HashMap<u32, ProcessInfo>,
+}
+
+impl Default for ProcessCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ProcessCache {
+    pub fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+        }
+    }
+
+    /// Enumerate running processes, reusing cached path/arch for unchanged
+    /// PIDs. Never fails: an inaccessible snapshot simply yields an empty list.
+    pub fn refresh(&mut self) -> Vec<ProcessInfo> {
+        let mut result = Vec::new();
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
+            self.entries.clear();
+            return result;
+        }
+        let snapshot = OwnedHandle(snapshot);
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut next_entries = HashMap::new();
+        let mut ok = unsafe { Process32FirstW(snapshot.0, &mut entry) };
+        while ok != 0 {
+            let pid = entry.th32ProcessID;
+            if pid != 0 && pid != 4 {
+                let name = from_wide_slice(&entry.szExeFile);
+                if !name.is_empty() {
+                    let info = match self.entries.remove(&pid) {
+                        Some(previous) if previous.name.eq_ignore_ascii_case(&name) => previous,
+                        _ => {
+                            let (path, arch) = inspect_process(pid);
+                            ProcessInfo {
+                                pid,
+                                name,
+                                path,
+                                arch: arch.unwrap_or_else(Arch::host),
+                            }
+                        }
+                    };
+                    next_entries.insert(pid, info.clone());
+                    result.push(info);
+                }
+            }
+            ok = unsafe { Process32NextW(snapshot.0, &mut entry) };
+        }
+        self.entries = next_entries;
+        result.sort_by_cached_key(|p| (p.name.to_ascii_lowercase(), p.pid));
+        result
+    }
+}
+
 /// Enumerate running processes. Never fails: an inaccessible snapshot simply
 /// yields an empty list.
 pub fn list_processes() -> Vec<ProcessInfo> {
-    let mut result = Vec::new();
-    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-    if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
-        return result;
-    }
-    let snapshot = OwnedHandle(snapshot);
-    let mut entry = PROCESSENTRY32W {
-        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
-        ..Default::default()
-    };
-    let mut ok = unsafe { Process32FirstW(snapshot.0, &mut entry) };
-    while ok != 0 {
-        let pid = entry.th32ProcessID;
-        if pid != 0 && pid != 4 {
-            let name = from_wide_slice(&entry.szExeFile);
-            if !name.is_empty() {
-                let (path, arch) = inspect_process(pid);
-                result.push(ProcessInfo {
-                    pid,
-                    name,
-                    path,
-                    arch: arch.unwrap_or_else(Arch::host),
-                });
-            }
-        }
-        ok = unsafe { Process32NextW(snapshot.0, &mut entry) };
-    }
-    result.sort_by(|a, b| {
-        a.name
-            .to_ascii_lowercase()
-            .cmp(&b.name.to_ascii_lowercase())
-            .then(a.pid.cmp(&b.pid))
-    });
-    result
+    ProcessCache::new().refresh()
 }
 
 /// Query the executable path and architecture of a process.
@@ -181,11 +215,24 @@ pub fn arch_of_pid(pid: u32) -> Option<Arch> {
 }
 
 fn query_image_path(handle: HANDLE) -> Option<String> {
-    let mut buf = vec![0u16; 32768];
+    // Most image paths fit in 1024 UTF-16 code units; avoid allocating a
+    // 64 KiB zeroed buffer for every process in every scan.
+    let mut buf = [0u16; 1024];
     let mut len = buf.len() as u32;
-    let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) };
+    let mut ok = unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) };
     if ok == 0 {
-        return None;
+        // ERROR_INSUFFICIENT_BUFFER (122): retry with the maximum path size.
+        if unsafe { GetLastError() } != 122 {
+            return None;
+        }
+        let mut big = vec![0u16; 32768];
+        len = big.len() as u32;
+        ok = unsafe { QueryFullProcessImageNameW(handle, 0, big.as_mut_ptr(), &mut len) };
+        if ok == 0 {
+            return None;
+        }
+        let path = from_wide_slice(&big[..len as usize]);
+        return (!path.is_empty()).then_some(path);
     }
     let path = from_wide_slice(&buf[..len as usize]);
     (!path.is_empty()).then_some(path)
@@ -308,6 +355,25 @@ mod tests {
         assert_eq!(Arch::X64.label(), "x64");
         assert_eq!(Arch::X86.label(), "x86");
         assert_eq!(Arch::host(), Arch::X64);
+    }
+
+    #[test]
+    fn process_cache_refreshes_repeatedly() {
+        let mut cache = ProcessCache::new();
+        let first = cache.refresh();
+        let pid = current_pid();
+        let info = first
+            .iter()
+            .find(|p| p.pid == pid)
+            .expect("current process in first refresh");
+        let second = cache.refresh();
+        let again = second
+            .iter()
+            .find(|p| p.pid == pid)
+            .expect("current process in second refresh");
+        assert_eq!(again, info);
+        // The cached snapshot still reports our own process accurately.
+        assert!(second.iter().any(|p| p.pid == pid && p.path.is_some()));
     }
 
     #[test]

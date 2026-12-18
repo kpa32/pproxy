@@ -1,0 +1,75 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+      Name="PProxy"
+      Manufacturer="PProxy contributors"
+      Version="$(var.Version)"
+      UpgradeCode="50406373-213E-40B5-B5FE-257FEE6F4722"
+      Compressed="yes"
+      Scope="perUser">
+    <SummaryInformation
+        Description="PProxy - per-process proxy configurator for Windows"
+        Manufacturer="PProxy contributors" />
+    <MajorUpgrade DowngradeErrorMessage="A newer version of PProxy is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsDir" Name="Programs">
+        <Directory Id="INSTALLDIR" Name="PProxy">
+          <Component Id="AppFiles" Guid="793B1856-B011-4043-84BA-1BAFE80E7FC8">
+            <File Id="PProxyExe" Source="$(var.StageDir)\pproxy.exe" KeyPath="yes" />
+            <File Id="HookDllX64" Source="$(var.StageDir)\pproxy_hook_x64.dll" />
+            <File Id="HookDllX86" Source="$(var.StageDir)\pproxy_hook_x86.dll" />
+            <File Id="Wow64Helper" Source="$(var.StageDir)\pproxy-wow64.exe" />
+            <File Id="Readme" Source="$(var.StageDir)\README.md" />
+            <File Id="License" Source="$(var.StageDir)\LICENSE" />
+            <File Id="Changelog" Source="$(var.StageDir)\CHANGELOG.md" />
+          </Component>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="AppMenuDir" Name="PProxy">
+        <Component Id="StartMenuShortcut" Guid="395FE9AF-BD56-44C5-BBB8-EDA4E0F442FB">
+          <Shortcut
+              Id="StartMenuShortcut"
+              Name="PProxy"
+              Target="[INSTALLDIR]pproxy.exe"
+              WorkingDirectory="INSTALLDIR" />
+          <RemoveFolder Id="RemoveAppMenuDir" On="uninstall" />
+          <RegistryValue
+              Root="HKCU"
+              Key="Software\PProxy"
+              Name="StartMenuShortcut"
+              Type="integer"
+              Value="1"
+              KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="DesktopFolder">
+      <Component Id="DesktopShortcut" Guid="7F0CE6DD-C6A3-425E-B531-E068DF366288">
+        <Shortcut
+            Id="DesktopShortcut"
+            Name="PProxy"
+            Target="[INSTALLDIR]pproxy.exe"
+            WorkingDirectory="INSTALLDIR" />
+        <RegistryValue
+            Root="HKCU"
+            Key="Software\PProxy"
+            Name="DesktopShortcut"
+            Type="integer"
+            Value="1"
+            KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+
+    <Feature Id="Main" Title="PProxy" Level="1">
+      <ComponentRef Id="AppFiles" />
+      <ComponentRef Id="StartMenuShortcut" />
+      <ComponentRef Id="DesktopShortcut" />
+    </Feature>
+  </Package>
+</Wix>

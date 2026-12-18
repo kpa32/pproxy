@@ -14,45 +14,46 @@ use crate::theme::{Palette, brand, with_alpha};
 use crate::ui;
 
 impl PProxyApp {
-    pub fn render_processes(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        let query = self.process_search.read(cx).value().to_lowercase();
-        let query = query.trim().to_string();
-        let filter_proxied = self.filter_proxied;
-
-        let mut filtered: Vec<ProcessInfo> = self
-            .processes
-            .iter()
-            .filter(|proc_info| {
-                let has_session = self.session_for(proc_info.pid).is_some();
-                if filter_proxied && !has_session {
-                    return false;
-                }
-                if query.is_empty() {
-                    return true;
-                }
-                proc_info.name.to_lowercase().contains(&query)
-                    || proc_info.pid.to_string().contains(&query)
-                    || proc_info
-                        .path
-                        .as_deref()
-                        .map(|path| path.to_lowercase().contains(&query))
-                        .unwrap_or(false)
-            })
-            .cloned()
-            .collect();
-        filtered.truncate(400);
+    pub fn render_processes(&mut self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.process_view_dirty {
+            self.rebuild_process_view(cx);
+        }
         let total = self.processes.len();
-        let matched = filtered.len();
+        let matched = self.filtered_processes.len();
         let proxied: usize = self.sessions.iter().filter(|s| s.state.is_live()).count();
 
-        let rows: Vec<AnyElement> = filtered
-            .into_iter()
-            .map(|proc_info| self.process_row(proc_info, p, cx).into_any_element())
-            .collect();
+        // Only render the visible slice of rows. Building hundreds of rows on
+        // every tick/frame is what made the list feel sluggish.
+        let palette = p.clone();
+        let list = uniform_list(
+            "process-list",
+            matched,
+            cx.processor(
+                move |this: &mut PProxyApp, range: std::ops::Range<usize>, _window, cx| {
+                    let mut rows = Vec::with_capacity(range.len());
+                    for ix in range {
+                        let Some(proc_info) = this.filtered_processes.get(ix) else {
+                            continue;
+                        };
+                        rows.push(
+                            div()
+                                .h(px(54.))
+                                .px(px(6.))
+                                .py(px(2.))
+                                .child(this.process_row(proc_info, &palette, cx))
+                                .into_any_element(),
+                        );
+                    }
+                    rows
+                },
+            ),
+        )
+        .size_full()
+        .track_scroll(&self.process_scroll);
 
-        let list_body: AnyElement = if rows.is_empty() {
+        let list_body: AnyElement = if matched == 0 {
             v_flex()
-                .flex_1()
+                .size_full()
                 .items_center()
                 .justify_center()
                 .gap(px(8.))
@@ -77,7 +78,7 @@ impl PProxyApp {
                 )
                 .into_any_element()
         } else {
-            v_flex().gap(px(1.)).children(rows).into_any_element()
+            list.into_any_element()
         };
 
         let search = Input::new(&self.process_search).w(px(250.)).prefix(
@@ -88,12 +89,16 @@ impl PProxyApp {
         let all_btn = ui::segment_button("filter-all", "全部", !self.filter_proxied, p).on_click(
             cx.listener(|this, _, _window, cx| {
                 this.filter_proxied = false;
+                this.process_view_dirty = true;
+                this.scroll_process_list_top();
                 cx.notify();
             }),
         );
         let proxied_btn = ui::segment_button("filter-proxied", "已代理", self.filter_proxied, p)
             .on_click(cx.listener(|this, _, _window, cx| {
                 this.filter_proxied = true;
+                this.process_view_dirty = true;
+                this.scroll_process_list_top();
                 cx.notify();
             }));
         let refresh_btn = Button::new("refresh-processes")
@@ -195,11 +200,10 @@ impl PProxyApp {
                     .child(column_header)
                     .child(
                         div()
-                            .id("process-list")
+                            .relative()
                             .flex_1()
                             .min_h_0()
-                            .overflow_y_scroll()
-                            .p(px(6.))
+                            .w_full()
                             .child(list_body),
                     )
                     .child(footer),
@@ -208,7 +212,7 @@ impl PProxyApp {
 
     fn process_row(
         &self,
-        proc_info: ProcessInfo,
+        proc_info: &ProcessInfo,
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -310,11 +314,12 @@ impl PProxyApp {
                 .into_any_element()
         };
 
-        let arch = proc_info.arch.label().to_string();
+        let arch = proc_info.arch.label();
         let path_text = proc_info
             .path
-            .clone()
-            .unwrap_or_else(|| "路径不可见".into());
+            .as_deref()
+            .unwrap_or("路径不可见")
+            .to_string();
         let icon_image = proc_info
             .path
             .as_deref()
@@ -335,10 +340,10 @@ impl PProxyApp {
         h_flex()
             .id(ElementId::Name(format!("proc-row-{pid}").into()))
             .w_full()
+            .h_full()
             .items_center()
             .gap(px(10.))
             .px(px(10.))
-            .py(px(7.))
             .rounded(px(10.))
             .when(live, |el| el.bg(p.soft(brand())))
             .when(!live, |el| el.hover(|style| style.bg(p.list_hover)))

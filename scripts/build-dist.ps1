@@ -1,4 +1,5 @@
-# Builds release artifacts and packages them into dist/PProxy-<version>-windows-x64.zip.
+# Builds release artifacts and packages the portable ("green") distribution
+# into dist/PProxy-<version>-windows-x64-portable.zip.
 # Usage:
 #   powershell -ExecutionPolicy Bypass -File scripts/build-dist.ps1
 #   powershell -ExecutionPolicy Bypass -File scripts/build-dist.ps1 -SkipBuild   # CI: binaries already built
@@ -50,8 +51,24 @@ foreach ($source in $files.Keys) {
     Copy-Item $source (Join-Path $stage $files[$source])
 }
 
-$zip = "dist/PProxy-$Version-windows-x64.zip"
+# Portable marker: when present next to pproxy.exe the app stores config.json
+# in the same folder instead of %APPDATA%\PProxy.
+$portableText = @(
+    "PProxy portable mode marker",
+    "",
+    "While this file exists next to pproxy.exe, PProxy stores config.json in the same folder",
+    "instead of %APPDATA%\PProxy. Delete this file to use the default per-user config path."
+) -join [Environment]::NewLine
+[System.IO.File]::WriteAllText(
+    (Join-Path $stage "portable.txt"),
+    $portableText,
+    (New-Object System.Text.UTF8Encoding($false))
+)
+
+$zip = "dist/PProxy-$Version-windows-x64-portable.zip"
 if (Test-Path $zip) { Remove-Item -Force $zip }
-Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zip -Force
+# Include the top-level directory so extracting the zip does not spill files
+# across the extraction folder.
+Compress-Archive -Path $stage -DestinationPath $zip -Force
 Write-Output "Packaged $zip"
 Get-ChildItem $stage | Select-Object Name, Length | Format-Table -AutoSize

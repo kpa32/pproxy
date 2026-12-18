@@ -13,7 +13,7 @@ env:
 
 jobs:
   release:
-    name: Build & Publish Windows x64 Package
+    name: Build & Publish Windows x64 Packages
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -36,19 +36,48 @@ jobs:
           cargo build --release -p pproxy-hook --target i686-pc-windows-msvc
           cargo build --release -p pproxy-wow64 --target i686-pc-windows-msvc
 
-      - name: Package distribution
+      - name: Package portable zip (green version)
         shell: pwsh
         run: ./scripts/build-dist.ps1 -SkipBuild
 
-      - name: Upload build artifact
+      - name: Install WiX Toolset
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          if ($LASTEXITCODE -ne 0) {
+            dotnet tool update --global wix --version 5.0.2
+          }
+          if ($LASTEXITCODE -ne 0) { throw "Failed to install WiX toolset" }
+
+      - name: Build MSI installer
+        shell: pwsh
+        run: |
+          $wix = Join-Path $env:USERPROFILE ".dotnet\tools\wix.exe"
+          ./scripts/build-msi.ps1 -Wix $wix
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup --no-progress -y
+
+      - name: Build EXE installer
+        shell: pwsh
+        run: ./scripts/build-installer.ps1
+
+      - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
           name: PProxy-windows-x64
-          path: dist/PProxy-*-windows-x64.zip
+          path: |
+            dist/PProxy-*-windows-x64-portable.zip
+            dist/PProxy-*-windows-x64-setup.exe
+            dist/PProxy-*-windows-x64.msi
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/PProxy-*-windows-x64.zip
+          files: |
+            dist/PProxy-*-windows-x64-portable.zip
+            dist/PProxy-*-windows-x64-setup.exe
+            dist/PProxy-*-windows-x64.msi
           generate_release_notes: true
