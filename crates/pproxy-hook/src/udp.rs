@@ -9,18 +9,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Instant;
 
-use pproxy_core::ProxyProtocol;
 use pproxy_core::ipc::{EventCategory, LogLevel};
 use pproxy_core::socks5::{self, Reply, Target};
+use pproxy_core::{ProxyFailurePolicy, ProxyProtocol};
 use windows_sys::Win32::Networking::WinSock::{
     AF_INET, AF_INET6, FD_SET, IPPROTO_TCP, IPPROTO_UDP, LPWSAOVERLAPPED_COMPLETION_ROUTINE,
     MSG_PEEK, POLLERR, POLLHUP, POLLRDBAND, POLLRDNORM, SOCK_DGRAM, SOCK_STREAM, SOCKADDR, SOCKET,
-    SOCKET_ERROR, TIMEVAL, WSABUF, WSAEINVAL, WSAEMSGSIZE, WSAETIMEDOUT, WSAEWOULDBLOCK, WSAPOLLFD,
+    SOCKET_ERROR, TIMEVAL, WSABUF, WSAEHOSTUNREACH, WSAEINVAL, WSAEMSGSIZE, WSAENETUNREACH,
+    WSAETIMEDOUT, WSAEWOULDBLOCK, WSAPOLLFD,
 };
 use windows_sys::Win32::System::IO::OVERLAPPED;
 
 use crate::state::{
-    HookGuard, RuntimeConfig, current_config, in_hook, log_event, passthrough, pool,
+    HookGuard, ProxyAttemptMode, RuntimeConfig, current_config, in_hook, log_event, passthrough,
+    pool, proxy_attempt_mode, record_proxy_failure, record_proxy_success, tr, tr_format,
 };
 use crate::sys::{self, SockAddrBuf};
 use crate::tcp::{self, Route};
@@ -83,17 +85,51 @@ fn get_session(s: SOCKET) -> Option<Arc<UdpSession>> {
         .cloned()
 }
 
+struct UdpSetupError {
+    message: String,
+    /// True when the proxy itself could not be reached / did not respond.
+    outage: bool,
+}
+
+impl UdpSetupError {
+    fn outage(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            outage: true,
+        }
+    }
+
+    fn rejected(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            outage: false,
+        }
+    }
+}
+
+enum UdpDecision {
+    Session(Arc<UdpSession>),
+    Direct,
+    Blocked,
+}
+
 unsafe fn create_session(
     app_socket: SOCKET,
     app_family: u16,
     cfg: &RuntimeConfig,
-) -> Result<Arc<UdpSession>, String> {
+) -> Result<Arc<UdpSession>, UdpSetupError> {
     if cfg.protocol != ProxyProtocol::Socks5 {
-        return Err("当前出口不是 SOCKS5，不支持 UDP".into());
+        return Err(UdpSetupError::rejected(tr(
+            "当前出口不是 SOCKS5，不支持 UDP",
+            "Current egress is not SOCKS5; UDP is unsupported",
+        )));
     }
     let _guard = HookGuard::enter();
     let Some(originals) = sys::originals() else {
-        return Err("套接字未初始化".into());
+        return Err(UdpSetupError::rejected(tr(
+            "套接字未初始化",
+            "Sockets are not initialized",
+        )));
     };
     let deadline = Instant::now() + tcp::HANDSHAKE_TIMEOUT;
     let ctrl_family = if cfg.proxy_addr.is_ipv4() {
@@ -101,30 +137,72 @@ unsafe fn create_session(
     } else {
         AF_INET6 as i32
     };
-    let control = sys::new_socket(ctrl_family, SOCK_STREAM, IPPROTO_TCP)
-        .ok_or_else(|| format!("创建控制套接字失败 (错误码 {})", sys::last_error()))?;
+    let control = sys::new_socket(ctrl_family, SOCK_STREAM, IPPROTO_TCP).ok_or_else(|| {
+        let err = sys::last_error();
+        UdpSetupError::rejected(tr_format(
+            || format!("创建控制套接字失败 (错误码 {err})"),
+            || format!("Failed to create control socket (error {err})"),
+        ))
+    })?;
 
-    let attempt = (|| -> Result<SOCKET, String> {
-        unsafe { sys::connect_socket(control, cfg.proxy_addr) }
-            .map_err(|err| format!("连接代理 {} 失败 (错误码 {err})", cfg.proxy_label))?;
-        unsafe { tcp::negotiate_socks5(control, cfg, deadline) }.map_err(|e| e.describe())?;
+    let attempt = (|| -> Result<SOCKET, UdpSetupError> {
+        unsafe { sys::connect_socket(control, cfg.proxy_addr) }.map_err(|err| {
+            UdpSetupError::outage(tr_format(
+                || format!("连接代理 {} 失败 (错误码 {err})", cfg.proxy_label),
+                || {
+                    format!(
+                        "Failed to connect to proxy {} (error {err})",
+                        cfg.proxy_label
+                    )
+                },
+            ))
+        })?;
+        unsafe { tcp::negotiate_socks5(control, cfg, deadline) }.map_err(|e| {
+            if e.is_proxy_outage() {
+                UdpSetupError::outage(e.describe())
+            } else {
+                UdpSetupError::rejected(e.describe())
+            }
+        })?;
         let req = socks5::udp_associate_request();
-        unsafe { sys::send_all_deadline(control, &req, deadline) }
-            .map_err(|err| format!("发送 UDP ASSOCIATE 失败 (错误码 {err})"))?;
-        let reply =
-            unsafe { tcp::read_socks5_reply(control, deadline) }.map_err(|e| e.describe())?;
+        unsafe { sys::send_all_deadline(control, &req, deadline) }.map_err(|err| {
+            UdpSetupError::outage(tr_format(
+                || format!("发送 UDP ASSOCIATE 失败 (错误码 {err})"),
+                || format!("Failed to send UDP ASSOCIATE (error {err})"),
+            ))
+        })?;
+        let reply = unsafe { tcp::read_socks5_reply(control, deadline) }.map_err(|e| {
+            if e.is_proxy_outage() {
+                UdpSetupError::outage(e.describe())
+            } else {
+                UdpSetupError::rejected(e.describe())
+            }
+        })?;
         let bind = match reply {
             Reply::Success {
                 bind: Some(addr), ..
             } => addr,
             Reply::Success { bind: None, .. } => {
-                return Err("UDP ASSOCIATE 响应缺少可用的中继地址".into());
+                return Err(UdpSetupError::rejected(tr(
+                    "UDP ASSOCIATE 响应缺少可用的中继地址",
+                    "UDP ASSOCIATE response has no usable relay address",
+                )));
             }
             Reply::Failed { code, .. } => {
-                return Err(format!(
-                    "UDP ASSOCIATE 被拒绝: {} (0x{code:02x})",
-                    socks5::reply_error_message(code)
-                ));
+                return Err(UdpSetupError::rejected(tr_format(
+                    || {
+                        format!(
+                            "UDP ASSOCIATE 被拒绝: {} (0x{code:02x})",
+                            socks5::reply_error_message(code)
+                        )
+                    },
+                    || {
+                        format!(
+                            "UDP ASSOCIATE rejected: {} (0x{code:02x})",
+                            socks5::reply_error_message(code)
+                        )
+                    },
+                )));
             }
         };
         let relay_ip = if bind.ip().is_unspecified() {
@@ -138,11 +216,19 @@ unsafe fn create_session(
         } else {
             AF_INET6 as i32
         };
-        let relay = sys::new_socket(relay_family, SOCK_DGRAM, IPPROTO_UDP)
-            .ok_or_else(|| format!("创建 UDP 中继套接字失败 (错误码 {})", sys::last_error()))?;
+        let relay = sys::new_socket(relay_family, SOCK_DGRAM, IPPROTO_UDP).ok_or_else(|| {
+            let err = sys::last_error();
+            UdpSetupError::rejected(tr_format(
+                || format!("创建 UDP 中继套接字失败 (错误码 {err})"),
+                || format!("Failed to create UDP relay socket (error {err})"),
+            ))
+        })?;
         if let Err(err) = unsafe { sys::connect_socket(relay, relay_addr) } {
             unsafe { (originals.closesocket)(relay) };
-            return Err(format!("连接 UDP 中继 {relay_addr} 失败 (错误码 {err})"));
+            return Err(UdpSetupError::outage(tr_format(
+                || format!("连接 UDP 中继 {relay_addr} 失败 (错误码 {err})"),
+                || format!("Failed to connect to UDP relay {relay_addr} (error {err})"),
+            )));
         }
         Ok(relay)
     })();
@@ -164,42 +250,150 @@ unsafe fn create_session(
     }
 }
 
-/// Look up an existing session or create one lazily. Returns `None` when UDP
-/// tunneling is unavailable; callers then fail open to direct I/O.
-unsafe fn get_or_create(
+/// Decide the path for a UDP socket that needs the proxy: reuse/create a
+/// SOCKS5 relay session, fall back to direct (policy `Direct`), or block
+/// (policy `Block`) when the proxy is unavailable.
+unsafe fn resolve_udp_session(
     app_socket: SOCKET,
     app_family: u16,
     cfg: &RuntimeConfig,
-) -> Option<Arc<UdpSession>> {
+) -> UdpDecision {
     if let Some(existing) = get_session(app_socket) {
-        return Some(existing);
+        return UdpDecision::Session(existing);
+    }
+    match proxy_attempt_mode(cfg.proxy_failure) {
+        ProxyAttemptMode::SkipToBlock => return UdpDecision::Blocked,
+        ProxyAttemptMode::SkipToDirect => return UdpDecision::Direct,
+        ProxyAttemptMode::TryProxy => {}
     }
     match unsafe { create_session(app_socket, app_family, cfg) } {
         Ok(session) => {
             let mut map = SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = map.get(&app_socket) {
-                return Some(existing.clone());
+                return UdpDecision::Session(existing.clone());
             }
             map.insert(app_socket, session.clone());
+            if record_proxy_success() {
+                log_event(
+                    LogLevel::Info,
+                    EventCategory::Udp,
+                    tr_format(
+                        || format!("代理已恢复 → {}", cfg.proxy_label),
+                        || format!("Proxy recovered → {}", cfg.proxy_label),
+                    ),
+                );
+            }
             log_event(
                 LogLevel::Info,
                 EventCategory::Udp,
-                format!(
-                    "UDP 中继已建立 → {} (SOCKS5 UDP ASSOCIATE)",
-                    cfg.proxy_label
+                tr_format(
+                    || {
+                        format!(
+                            "UDP 中继已建立 → {} (SOCKS5 UDP ASSOCIATE)",
+                            cfg.proxy_label
+                        )
+                    },
+                    || {
+                        format!(
+                            "UDP relay established → {} (SOCKS5 UDP ASSOCIATE)",
+                            cfg.proxy_label
+                        )
+                    },
                 ),
             );
-            Some(session)
+            UdpDecision::Session(session)
         }
         Err(err) => {
-            log_event(
-                LogLevel::Warn,
-                EventCategory::Udp,
-                format!("UDP 代理不可用，回退直连: {err}"),
-            );
-            None
+            if err.outage {
+                let first = record_proxy_failure();
+                match cfg.proxy_failure {
+                    ProxyFailurePolicy::Direct => {
+                        if first {
+                            log_event(
+                                LogLevel::Warn,
+                                EventCategory::Udp,
+                                tr_format(
+                                    || {
+                                        format!(
+                                            "UDP 代理 {} 不可用，回退直连: {}",
+                                            cfg.proxy_label, err.message
+                                        )
+                                    },
+                                    || {
+                                        format!(
+                                            "UDP proxy {} unavailable, falling back to direct: {}",
+                                            cfg.proxy_label, err.message
+                                        )
+                                    },
+                                ),
+                            );
+                        }
+                        UdpDecision::Direct
+                    }
+                    ProxyFailurePolicy::Block => {
+                        if first {
+                            log_event(
+                                LogLevel::Warn,
+                                EventCategory::Udp,
+                                tr_format(
+                                    || {
+                                        format!(
+                                            "UDP 代理 {} 不可用，已阻断 UDP: {}",
+                                            cfg.proxy_label, err.message
+                                        )
+                                    },
+                                    || {
+                                        format!(
+                                            "UDP proxy {} unavailable, UDP blocked: {}",
+                                            cfg.proxy_label, err.message
+                                        )
+                                    },
+                                ),
+                            );
+                        }
+                        UdpDecision::Blocked
+                    }
+                }
+            } else {
+                log_event(
+                    LogLevel::Warn,
+                    EventCategory::Udp,
+                    tr_format(
+                        || format!("UDP 代理失败: {}", err.message),
+                        || format!("UDP proxy failed: {}", err.message),
+                    ),
+                );
+                UdpDecision::Blocked
+            }
         }
     }
+}
+
+/// Policy decision when the protocol itself cannot carry UDP (HTTP egress).
+fn udp_unsupported_decision(cfg: &RuntimeConfig) -> UdpDecision {
+    match cfg.proxy_failure {
+        ProxyFailurePolicy::Direct => UdpDecision::Direct,
+        ProxyFailurePolicy::Block => UdpDecision::Blocked,
+    }
+}
+
+unsafe fn connect_direct_target(s: SOCKET, family: u16, target: &Target) -> i32 {
+    let Some(originals) = sys::originals() else {
+        sys::set_error(WSAENETUNREACH);
+        return SOCKET_ERROR;
+    };
+    let Some((buf, len)) = (unsafe { tcp::resolve_direct_sockaddr(target, family, SOCK_DGRAM) })
+    else {
+        sys::set_error(WSAEHOSTUNREACH);
+        return SOCKET_ERROR;
+    };
+    let _guard = HookGuard::enter();
+    let rc = unsafe { (originals.connect)(s, buf.as_sockaddr(), len) };
+    if rc != 0 {
+        let err = sys::last_error();
+        sys::set_error(err);
+    }
+    rc
 }
 
 fn record_recent(session: &UdpSession, app: &Target, wire: &Target) {
@@ -264,7 +458,10 @@ unsafe fn send_through_session(
             log_event(
                 LogLevel::Error,
                 EventCategory::Udp,
-                format!("编码 UDP 报文失败: {err}"),
+                tr_format(
+                    || format!("编码 UDP 报文失败: {err}"),
+                    || format!("Failed to encode UDP datagram: {err}"),
+                ),
             );
             sys::set_error(WSAEINVAL);
             return SOCKET_ERROR;
@@ -279,7 +476,10 @@ unsafe fn send_through_session(
         log_event(
             LogLevel::Warn,
             EventCategory::Udp,
-            format!("UDP 中继发送失败 (错误码 {err}): {wire}"),
+            tr_format(
+                || format!("UDP 中继发送失败 (错误码 {err}): {wire}"),
+                || format!("UDP relay send failed (error {err}): {wire}"),
+            ),
         );
         return SOCKET_ERROR;
     }
@@ -401,7 +601,10 @@ unsafe fn session_read(
             log_event(
                 LogLevel::Warn,
                 EventCategory::Udp,
-                "收到无法解析的 SOCKS5 UDP 响应，已丢弃",
+                crate::state::tr(
+                    "收到无法解析的 SOCKS5 UDP 响应，已丢弃",
+                    "Discarding unparseable SOCKS5 UDP response",
+                ),
             );
             continue;
         };
@@ -504,20 +707,36 @@ pub unsafe fn connect_dgram(
         return SOCKET_ERROR;
     };
     let call_original = || unsafe { (originals.connect)(s, name, namelen) };
-    if cfg.protocol != ProxyProtocol::Socks5 || !cfg.proxy_udp {
-        return call_original();
-    }
     match tcp::route_for_target(target, cfg) {
         Route::Bypass => call_original(),
-        Route::Proxy(wire) => match unsafe { get_or_create(s, family, cfg) } {
-            Some(session) => {
-                *session.connected.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some((target.clone(), wire.clone()));
-                record_recent(&session, target, &wire);
-                0
+        Route::Proxy(wire) => {
+            if !cfg.proxy_udp {
+                // UDP proxying explicitly disabled by the user.
+                return unsafe { connect_direct_target(s, family, &wire) };
             }
-            None => call_original(),
-        },
+            if cfg.protocol != ProxyProtocol::Socks5 {
+                return match udp_unsupported_decision(cfg) {
+                    UdpDecision::Direct => unsafe { connect_direct_target(s, family, &wire) },
+                    UdpDecision::Blocked | UdpDecision::Session(_) => {
+                        sys::set_error(WSAENETUNREACH);
+                        SOCKET_ERROR
+                    }
+                };
+            }
+            match unsafe { resolve_udp_session(s, family, cfg) } {
+                UdpDecision::Session(session) => {
+                    *session.connected.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some((target.clone(), wire.clone()));
+                    record_recent(&session, target, &wire);
+                    0
+                }
+                UdpDecision::Direct => unsafe { connect_direct_target(s, family, &wire) },
+                UdpDecision::Blocked => {
+                    sys::set_error(WSAENETUNREACH);
+                    SOCKET_ERROR
+                }
+            }
+        }
     }
 }
 
@@ -553,16 +772,66 @@ pub unsafe extern "system" fn sendto_detour(
         let Some(family) = (unsafe { sys::sockaddr_family(to) }) else {
             return call_original();
         };
-        if cfg.protocol != ProxyProtocol::Socks5 || !cfg.proxy_udp {
-            return call_original();
-        }
         match tcp::route_for_target(&target, &cfg) {
             Route::Bypass => call_original(),
             Route::Proxy(wire) => {
-                let Some(session) = (unsafe { get_or_create(s, family, &cfg) }) else {
-                    return call_original();
-                };
-                unsafe { send_through_session(&session, data, &wire, &target) }
+                if !cfg.proxy_udp {
+                    let Some((direct, direct_len)) =
+                        (unsafe { tcp::resolve_direct_sockaddr(&wire, family, SOCK_DGRAM) })
+                    else {
+                        sys::set_error(WSAEHOSTUNREACH);
+                        return SOCKET_ERROR;
+                    };
+                    return unsafe {
+                        (originals.sendto)(s, buf, len, flags, direct.as_sockaddr(), direct_len)
+                    };
+                }
+                if cfg.protocol != ProxyProtocol::Socks5 {
+                    return match udp_unsupported_decision(&cfg) {
+                        UdpDecision::Direct => {
+                            let Some((direct, direct_len)) = (unsafe {
+                                tcp::resolve_direct_sockaddr(&wire, family, SOCK_DGRAM)
+                            }) else {
+                                sys::set_error(WSAEHOSTUNREACH);
+                                return SOCKET_ERROR;
+                            };
+                            unsafe {
+                                (originals.sendto)(
+                                    s,
+                                    buf,
+                                    len,
+                                    flags,
+                                    direct.as_sockaddr(),
+                                    direct_len,
+                                )
+                            }
+                        }
+                        UdpDecision::Blocked | UdpDecision::Session(_) => {
+                            sys::set_error(WSAENETUNREACH);
+                            SOCKET_ERROR
+                        }
+                    };
+                }
+                match unsafe { resolve_udp_session(s, family, &cfg) } {
+                    UdpDecision::Session(session) => unsafe {
+                        send_through_session(&session, data, &wire, &target)
+                    },
+                    UdpDecision::Direct => {
+                        let Some((direct, direct_len)) =
+                            (unsafe { tcp::resolve_direct_sockaddr(&wire, family, SOCK_DGRAM) })
+                        else {
+                            sys::set_error(WSAEHOSTUNREACH);
+                            return SOCKET_ERROR;
+                        };
+                        unsafe {
+                            (originals.sendto)(s, buf, len, flags, direct.as_sockaddr(), direct_len)
+                        }
+                    }
+                    UdpDecision::Blocked => {
+                        sys::set_error(WSAENETUNREACH);
+                        SOCKET_ERROR
+                    }
+                }
             }
         }
     } else {
@@ -719,16 +988,92 @@ pub unsafe extern "system" fn wsasendto_detour(
         let Some(family) = (unsafe { sys::sockaddr_family(to) }) else {
             return call_original();
         };
-        if cfg.protocol != ProxyProtocol::Socks5 || !cfg.proxy_udp {
-            return call_original();
-        }
         match tcp::route_for_target(&target, &cfg) {
             Route::Bypass => return call_original(),
             Route::Proxy(wire) => {
-                let Some(session) = (unsafe { get_or_create(s, family, &cfg) }) else {
-                    return call_original();
-                };
-                unsafe { send_through_session(&session, &data, &wire, &target) }
+                if !cfg.proxy_udp {
+                    let Some((direct, direct_len)) =
+                        (unsafe { tcp::resolve_direct_sockaddr(&wire, family, SOCK_DGRAM) })
+                    else {
+                        sys::set_error(WSAEHOSTUNREACH);
+                        return SOCKET_ERROR;
+                    };
+                    let rc = unsafe {
+                        (originals.wsasendto)(
+                            s,
+                            buffers,
+                            buffer_count,
+                            bytes_sent,
+                            flags,
+                            direct.as_sockaddr(),
+                            direct_len,
+                            overlapped,
+                            completion,
+                        )
+                    };
+                    return if rc == 0 { 0 } else { SOCKET_ERROR };
+                }
+                if cfg.protocol != ProxyProtocol::Socks5 {
+                    return match udp_unsupported_decision(&cfg) {
+                        UdpDecision::Direct => {
+                            let Some((direct, direct_len)) = (unsafe {
+                                tcp::resolve_direct_sockaddr(&wire, family, SOCK_DGRAM)
+                            }) else {
+                                sys::set_error(WSAEHOSTUNREACH);
+                                return SOCKET_ERROR;
+                            };
+                            let rc = unsafe {
+                                (originals.wsasendto)(
+                                    s,
+                                    buffers,
+                                    buffer_count,
+                                    bytes_sent,
+                                    flags,
+                                    direct.as_sockaddr(),
+                                    direct_len,
+                                    overlapped,
+                                    completion,
+                                )
+                            };
+                            if rc == 0 { 0 } else { SOCKET_ERROR }
+                        }
+                        UdpDecision::Blocked | UdpDecision::Session(_) => {
+                            sys::set_error(WSAENETUNREACH);
+                            SOCKET_ERROR
+                        }
+                    };
+                }
+                match unsafe { resolve_udp_session(s, family, &cfg) } {
+                    UdpDecision::Session(session) => unsafe {
+                        send_through_session(&session, &data, &wire, &target)
+                    },
+                    UdpDecision::Direct => {
+                        let Some((direct, direct_len)) =
+                            (unsafe { tcp::resolve_direct_sockaddr(&wire, family, SOCK_DGRAM) })
+                        else {
+                            sys::set_error(WSAEHOSTUNREACH);
+                            return SOCKET_ERROR;
+                        };
+                        let rc = unsafe {
+                            (originals.wsasendto)(
+                                s,
+                                buffers,
+                                buffer_count,
+                                bytes_sent,
+                                flags,
+                                direct.as_sockaddr(),
+                                direct_len,
+                                overlapped,
+                                completion,
+                            )
+                        };
+                        if rc == 0 { 0 } else { SOCKET_ERROR }
+                    }
+                    UdpDecision::Blocked => {
+                        sys::set_error(WSAENETUNREACH);
+                        SOCKET_ERROR
+                    }
+                }
             }
         }
     } else {

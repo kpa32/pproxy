@@ -42,7 +42,13 @@ pub struct MockProxy {
 
 impl MockProxy {
     pub fn start(config: MockConfig) -> std::io::Result<Self> {
-        let listener = TcpListener::bind("127.0.0.1:0")?;
+        Self::start_on(SocketAddr::from(([127, 0, 0, 1], 0)), config)
+    }
+
+    /// Start the proxy bound to an explicit address (used to simulate the
+    /// proxy coming back online on the same port after a failure test).
+    pub fn start_on(addr: SocketAddr, config: MockConfig) -> std::io::Result<Self> {
+        let listener = TcpListener::bind(addr)?;
         listener.set_nonblocking(true)?;
         let addr = listener.local_addr()?;
         let events = Arc::new(Mutex::new(Vec::new()));

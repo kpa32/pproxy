@@ -41,6 +41,7 @@ $files = @{
     "target/i686-pc-windows-msvc/release/pproxy_hook.dll"         = "pproxy_hook_x86.dll"
     "target/i686-pc-windows-msvc/release/pproxy-wow64.exe"        = "pproxy-wow64.exe"
     "README.md"                                                   = "README.md"
+    "README.zh-CN.md"                                             = "README.zh-CN.md"
     "LICENSE"                                                     = "LICENSE"
     "CHANGELOG.md"                                                = "CHANGELOG.md"
 }
@@ -57,7 +58,7 @@ $portableText = @(
     "PProxy portable mode marker",
     "",
     "While this file exists next to pproxy.exe, PProxy stores config.json in the same folder",
-    "instead of %APPDATA%\PProxy. Delete this file to use the default per-user config path."
+    "instead of ~/.pproxy/config.json. Delete this file to use the default per-user config path."
 ) -join [Environment]::NewLine
 [System.IO.File]::WriteAllText(
     (Join-Path $stage "portable.txt"),

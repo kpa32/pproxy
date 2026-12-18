@@ -1,24 +1,26 @@
 //! TCP hooks: `connect` / `WSAConnect` / `WSAConnectByName*` / `WSAConnectByList`
 //! / `ConnectEx` + `ioctlsocket` / `WSAEventSelect` bookkeeping.
 
-use std::ffi::c_void;
+use std::ffi::{CString, c_void};
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
-use pproxy_core::ProxyProtocol;
 use pproxy_core::http::{self, ConnectResponse};
 use pproxy_core::ipc::{EventCategory, LogLevel};
 use pproxy_core::rules::should_bypass;
 use pproxy_core::socks5::{self, Reply, Target};
+use pproxy_core::{ProxyFailurePolicy, ProxyProtocol};
 use windows_sys::Win32::Networking::WinSock::{
-    FIONBIO, QOS, SD_BOTH, SOCKADDR, SOCKET, SOCKET_ADDRESS_LIST, SOCKET_ERROR, WSABUF,
-    WSAEAFNOSUPPORT, WSAECONNREFUSED, WSAECONNRESET, WSAETIMEDOUT, WSAEVENT,
+    ADDRINFOA, FIONBIO, IPPROTO_TCP, QOS, SD_BOTH, SOCK_STREAM, SOCKADDR, SOCKET,
+    SOCKET_ADDRESS_LIST, SOCKET_ERROR, WSABUF, WSAEAFNOSUPPORT, WSAECONNREFUSED, WSAECONNRESET,
+    WSAETIMEDOUT, WSAEVENT, WSAHOST_NOT_FOUND,
 };
 use windows_sys::Win32::System::IO::OVERLAPPED;
 
 use crate::dns::service_port;
 use crate::state::{
-    HookGuard, RuntimeConfig, current_config, in_hook, log_event, passthrough, pool,
+    HookGuard, ProxyAttemptMode, RuntimeConfig, current_config, in_hook, log_event, passthrough,
+    pool, proxy_attempt_mode, record_proxy_failure, record_proxy_success, tr, tr_format,
 };
 use crate::sys::{self, BlockingScope, SockAddrBuf};
 
@@ -61,6 +63,13 @@ pub enum HandshakeError {
 }
 
 impl HandshakeError {
+    /// True when the failure indicates the proxy itself is unreachable or
+    /// unresponsive (eligible for the proxy-failure policy), as opposed to a
+    /// reachable proxy rejecting our authentication or request.
+    pub fn is_proxy_outage(&self) -> bool {
+        matches!(self, Self::Timeout | Self::Io(_))
+    }
+
     pub fn to_wsa(&self) -> i32 {
         match self {
             Self::Timeout => WSAETIMEDOUT,
@@ -79,20 +88,42 @@ impl HandshakeError {
     }
 
     pub fn describe(&self) -> String {
+        let lang = crate::state::language();
+        let tr = |zh: &'static str, en: &'static str| pproxy_core::i18n::t(lang, zh, en);
         match self {
-            Self::Timeout => "握手超时".into(),
-            Self::Io(code) => format!("网络错误 (错误码 {code})"),
-            Self::Protocol(msg) => format!("协议错误: {msg}"),
-            Self::Auth(msg) => format!("认证失败: {msg}"),
-            Self::Rejected(code) => format!(
-                "代理拒绝连接: {} (0x{code:02x})",
-                socks5::reply_error_message(*code)
-            ),
+            Self::Timeout => tr("握手超时", "Handshake timed out").into(),
+            Self::Io(code) => match lang {
+                pproxy_core::Language::ZhCn => format!("网络错误 (错误码 {code})"),
+                pproxy_core::Language::En => format!("Network error (code {code})"),
+            },
+            Self::Protocol(msg) => format!("{}: {msg}", tr("协议错误", "Protocol error")),
+            Self::Auth(msg) => format!("{}: {msg}", tr("认证失败", "Authentication failed")),
+            Self::Rejected(code) => match lang {
+                pproxy_core::Language::ZhCn => format!(
+                    "代理拒绝连接: {} (0x{code:02x})",
+                    socks5::reply_error_message(*code)
+                ),
+                pproxy_core::Language::En => format!(
+                    "Proxy rejected connection: {} (0x{code:02x})",
+                    socks5::reply_error_message(*code)
+                ),
+            },
             Self::HttpStatus(status) => {
                 if *status == 407 {
-                    "HTTP 代理要求认证 (407)".into()
+                    tr(
+                        "HTTP 代理要求认证 (407)",
+                        "HTTP proxy requires authentication (407)",
+                    )
+                    .into()
                 } else {
-                    format!("HTTP 代理返回状态 {status}")
+                    match lang {
+                        pproxy_core::Language::ZhCn => {
+                            format!("HTTP 代理返回状态 {status}")
+                        }
+                        pproxy_core::Language::En => {
+                            format!("HTTP proxy returned status {status}")
+                        }
+                    }
                 }
             }
         }
@@ -131,7 +162,13 @@ pub(crate) unsafe fn negotiate_socks5(
         socks5::METHOD_NO_AUTH => Ok(()),
         socks5::METHOD_USER_PASS => {
             if !cfg.has_credentials() {
-                return Err(HandshakeError::Auth("代理要求用户名密码认证".into()));
+                return Err(HandshakeError::Auth(
+                    tr(
+                        "代理要求用户名密码认证",
+                        "Proxy requires username/password authentication",
+                    )
+                    .into(),
+                ));
             }
             let req = socks5::auth_request(&cfg.username, &cfg.password)
                 .map_err(|e| HandshakeError::Auth(e.to_string()))?;
@@ -140,8 +177,9 @@ pub(crate) unsafe fn negotiate_socks5(
             unsafe { recv_exact(s, &mut auth_reply, deadline) }?;
             socks5::parse_auth_reply(&auth_reply).map_err(|e| HandshakeError::Auth(e.to_string()))
         }
-        other => Err(HandshakeError::Auth(format!(
-            "代理选择了未知认证方式: {other:#x}"
+        other => Err(HandshakeError::Auth(tr_format(
+            || format!("代理选择了未知认证方式: {other:#x}"),
+            || format!("Proxy chose an unknown authentication method: {other:#x}"),
         ))),
     }
 }
@@ -174,12 +212,17 @@ pub(crate) unsafe fn read_socks5_reply(
             full.extend_from_slice(&tail);
         }
         other => {
-            return Err(HandshakeError::Protocol(format!("不支持的 ATYP: {other}")));
+            return Err(HandshakeError::Protocol(tr_format(
+                || format!("不支持的 ATYP: {other}"),
+                || format!("Unsupported ATYP: {other}"),
+            )));
         }
     }
     match socks5::parse_reply(&full).map_err(|e| HandshakeError::Protocol(e.to_string()))? {
         Some(reply) => Ok(reply),
-        None => Err(HandshakeError::Protocol("SOCKS5 响应不完整".into())),
+        None => Err(HandshakeError::Protocol(
+            tr("SOCKS5 响应不完整", "Incomplete SOCKS5 response").into(),
+        )),
     }
 }
 
@@ -216,7 +259,13 @@ pub(crate) unsafe fn http_connect(
         let n =
             unsafe { sys::recv_some_deadline(s, &mut chunk, deadline) }.map_err(map_io_error)?;
         if n == 0 {
-            return Err(HandshakeError::Protocol("HTTP 代理提前关闭连接".into()));
+            return Err(HandshakeError::Protocol(
+                tr(
+                    "HTTP 代理提前关闭连接",
+                    "HTTP proxy closed the connection early",
+                )
+                .into(),
+            ));
         }
         buf.extend_from_slice(&chunk[..n]);
         match http::parse_connect_response(&buf) {
@@ -242,6 +291,177 @@ pub(crate) unsafe fn proxy_handshake(
     }
 }
 
+/// Create a direct connection on the application's socket to `target`.
+/// For domain targets (including fake-IP mapped domains) the name is resolved
+/// through the original local `getaddrinfo` before connecting.
+unsafe fn connect_direct_target(s: SOCKET, target: &Target) -> i32 {
+    let Some(originals) = sys::originals() else {
+        sys::set_error(WSAECONNRESET);
+        return SOCKET_ERROR;
+    };
+    let _guard = HookGuard::enter();
+    let _blocking = BlockingScope::enter(s);
+    match target {
+        Target::Ip(_) => {
+            let family = unsafe { socket_family_of(s) };
+            let mut buf = SockAddrBuf::zeroed();
+            let Some(len) = sys::target_to_sockaddr(target, family, &mut buf) else {
+                sys::set_error(WSAEAFNOSUPPORT);
+                return SOCKET_ERROR;
+            };
+            let rc = unsafe { (originals.connect)(s, buf.as_sockaddr(), len) };
+            if rc != 0 {
+                let err = sys::last_error();
+                sys::set_error(err);
+            }
+            rc
+        }
+        Target::Domain(domain, port) => {
+            let Ok(host) = CString::new(domain.as_str()) else {
+                sys::set_error(WSAHOST_NOT_FOUND);
+                return SOCKET_ERROR;
+            };
+            let service_text = port.to_string();
+            let Ok(service) = CString::new(service_text) else {
+                sys::set_error(WSAHOST_NOT_FOUND);
+                return SOCKET_ERROR;
+            };
+            let family = unsafe { socket_family_of(s) };
+            let hints = ADDRINFOA {
+                ai_flags: 0,
+                ai_family: family as i32,
+                ai_socktype: SOCK_STREAM,
+                ai_protocol: IPPROTO_TCP,
+                ai_addrlen: 0,
+                ai_canonname: std::ptr::null_mut(),
+                ai_addr: std::ptr::null_mut(),
+                ai_next: std::ptr::null_mut(),
+            };
+            let mut result: *mut ADDRINFOA = std::ptr::null_mut();
+            let rc = unsafe {
+                (originals.getaddrinfo)(
+                    host.as_ptr() as *const u8,
+                    service.as_ptr() as *const u8,
+                    &hints,
+                    &mut result,
+                )
+            };
+            if rc != 0 || result.is_null() {
+                sys::set_error(WSAHOST_NOT_FOUND);
+                return SOCKET_ERROR;
+            }
+            let mut last_err = WSAECONNREFUSED;
+            let mut node = result;
+            while !node.is_null() {
+                let entry = unsafe { &*node };
+                let rc = unsafe { (originals.connect)(s, entry.ai_addr, entry.ai_addrlen as i32) };
+                if rc == 0 {
+                    last_err = 0;
+                    break;
+                }
+                last_err = sys::last_error();
+                node = entry.ai_next;
+            }
+            unsafe { (originals.freeaddrinfo)(result) };
+            if last_err == 0 {
+                0
+            } else {
+                sys::set_error(last_err);
+                SOCKET_ERROR
+            }
+        }
+    }
+}
+
+/// Resolve a direct destination (real IP or local DNS for a domain) into a
+/// sockaddr buffer compatible with `family` and `socktype`.
+pub(crate) unsafe fn resolve_direct_sockaddr(
+    target: &Target,
+    family: u16,
+    socktype: i32,
+) -> Option<(SockAddrBuf, i32)> {
+    match target {
+        Target::Ip(_) => {
+            let mut buf = SockAddrBuf::zeroed();
+            let len = sys::target_to_sockaddr(target, family, &mut buf)?;
+            Some((buf, len))
+        }
+        Target::Domain(domain, port) => {
+            let originals = sys::originals()?;
+            let _guard = HookGuard::enter();
+            let host = CString::new(domain.as_str()).ok()?;
+            let service_text = port.to_string();
+            let service = CString::new(service_text).ok()?;
+            let hints = ADDRINFOA {
+                ai_flags: 0,
+                ai_family: family as i32,
+                ai_socktype: socktype,
+                ai_protocol: if socktype == SOCK_STREAM {
+                    IPPROTO_TCP
+                } else {
+                    windows_sys::Win32::Networking::WinSock::IPPROTO_UDP
+                },
+                ai_addrlen: 0,
+                ai_canonname: std::ptr::null_mut(),
+                ai_addr: std::ptr::null_mut(),
+                ai_next: std::ptr::null_mut(),
+            };
+            let mut result: *mut ADDRINFOA = std::ptr::null_mut();
+            let rc = unsafe {
+                (originals.getaddrinfo)(
+                    host.as_ptr() as *const u8,
+                    service.as_ptr() as *const u8,
+                    &hints,
+                    &mut result,
+                )
+            };
+            if rc != 0 || result.is_null() {
+                return None;
+            }
+            let entry = unsafe { &*result };
+            let len = entry.ai_addrlen as i32;
+            let mut buf = SockAddrBuf::zeroed();
+            let copy_ok = len > 0 && (len as usize) <= buf.0.len() && !entry.ai_addr.is_null();
+            if copy_ok {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        entry.ai_addr as *const u8,
+                        buf.0.as_mut_ptr(),
+                        len as usize,
+                    );
+                }
+            }
+            unsafe { (originals.freeaddrinfo)(result) };
+            copy_ok.then_some((buf, len))
+        }
+    }
+}
+
+/// Connect `s` directly and log the first fallback in a failure window.
+unsafe fn fallback_direct(s: SOCKET, target: &Target, cfg: &RuntimeConfig, err: i32) -> i32 {
+    if record_proxy_failure() {
+        log_event(
+            LogLevel::Warn,
+            EventCategory::Tcp,
+            tr_format(
+                || {
+                    format!(
+                        "代理 {} 不可用 (错误码 {err})，已回退直连: {target}",
+                        cfg.proxy_label
+                    )
+                },
+                || {
+                    format!(
+                        "Proxy {} unavailable (error {err}); falling back to direct: {target}",
+                        cfg.proxy_label
+                    )
+                },
+            ),
+        );
+    }
+    unsafe { connect_direct_target(s, target) }
+}
+
 /// Replace the destination of `s` with the proxy, connect and complete the
 /// tunnel handshake. Returns 0 on success or `SOCKET_ERROR` with the WSA
 /// error set.
@@ -255,15 +475,37 @@ pub(crate) unsafe fn connect_via_proxy(
         sys::set_error(WSAECONNRESET);
         return SOCKET_ERROR;
     };
+
+    match proxy_attempt_mode(cfg.proxy_failure) {
+        ProxyAttemptMode::SkipToBlock => {
+            sys::set_error(WSAECONNREFUSED);
+            return SOCKET_ERROR;
+        }
+        ProxyAttemptMode::SkipToDirect => {
+            return unsafe { connect_direct_target(s, target) };
+        }
+        ProxyAttemptMode::TryProxy => {}
+    }
+
     let mut proxy_buf = SockAddrBuf::zeroed();
     let Some(proxy_len) = sys::fill_proxy_sockaddr(&mut proxy_buf, cfg.proxy_addr, socket_family)
     else {
         log_event(
             LogLevel::Error,
             EventCategory::Tcp,
-            format!(
-                "无法代理 {target}: 代理地址 {} 与套接字地址族不兼容",
-                cfg.proxy_label
+            tr_format(
+                || {
+                    format!(
+                        "无法代理 {target}: 代理地址 {} 与套接字地址族不兼容",
+                        cfg.proxy_label
+                    )
+                },
+                || {
+                    format!(
+                        "Cannot proxy {target}: proxy address {} is incompatible with the socket address family",
+                        cfg.proxy_label
+                    )
+                },
             ),
         );
         sys::set_error(WSAEAFNOSUPPORT);
@@ -275,25 +517,77 @@ pub(crate) unsafe fn connect_via_proxy(
     let rc = unsafe { (originals.connect)(s, proxy_buf.as_sockaddr(), proxy_len) };
     if rc != 0 {
         let err = sys::last_error();
-        sys::set_error(err);
-        log_event(
-            LogLevel::Error,
-            EventCategory::Tcp,
-            format!("连接代理 {} 失败 (错误码 {err}): {target}", cfg.proxy_label),
-        );
-        return SOCKET_ERROR;
+        match cfg.proxy_failure {
+            ProxyFailurePolicy::Direct => {
+                // A failed connect leaves the socket reusable on Windows.
+                return unsafe { fallback_direct(s, target, cfg, err) };
+            }
+            ProxyFailurePolicy::Block => {
+                if record_proxy_failure() {
+                    log_event(
+                        LogLevel::Warn,
+                        EventCategory::Tcp,
+                        tr_format(
+                            || {
+                                format!(
+                                    "代理 {} 不可用 (错误码 {err})，已阻断连接: {target}",
+                                    cfg.proxy_label
+                                )
+                            },
+                            || {
+                                format!(
+                                    "Proxy {} unavailable (error {err}); connection blocked: {target}",
+                                    cfg.proxy_label
+                                )
+                            },
+                        ),
+                    );
+                }
+                sys::set_error(err);
+                return SOCKET_ERROR;
+            }
+        }
     }
     if let Err(err) = unsafe { proxy_handshake(s, cfg, target) } {
         unsafe {
             windows_sys::Win32::Networking::WinSock::shutdown(s, SD_BOTH);
         }
+        if err.is_proxy_outage() && record_proxy_failure() {
+            log_event(
+                LogLevel::Warn,
+                EventCategory::Tcp,
+                tr_format(
+                    || format!("代理 {} 无响应，进入失败冷却: {target}", cfg.proxy_label),
+                    || {
+                        format!(
+                            "Proxy {} is unresponsive; entering failure cooldown: {target}",
+                            cfg.proxy_label
+                        )
+                    },
+                ),
+            );
+        }
         sys::set_error(err.to_wsa());
         log_event(
             LogLevel::Error,
             EventCategory::Tcp,
-            format!("代理握手失败 {target}: {}", err.describe()),
+            format!(
+                "{} {target}: {}",
+                tr("代理握手失败", "Proxy handshake failed"),
+                err.describe()
+            ),
         );
         return SOCKET_ERROR;
+    }
+    if record_proxy_success() {
+        log_event(
+            LogLevel::Info,
+            EventCategory::Tcp,
+            tr_format(
+                || format!("代理已恢复 → {}", cfg.proxy_label),
+                || format!("Proxy recovered → {}", cfg.proxy_label),
+            ),
+        );
     }
     log_event(
         LogLevel::Info,
@@ -752,7 +1046,10 @@ pub unsafe extern "system" fn connect_ex_detour(
                     log_event(
                         LogLevel::Error,
                         EventCategory::Tcp,
-                        format!("ConnectEx 初始数据发送失败 (错误码 {err})"),
+                        tr_format(
+                            || format!("ConnectEx 初始数据发送失败 (错误码 {err})"),
+                            || format!("ConnectEx initial data send failed (error {err})"),
+                        ),
                     );
                     return 0;
                 }
@@ -807,7 +1104,30 @@ mod tests {
             remote_dns: true,
             proxy_udp: true,
             bypass_lan,
+            proxy_failure: pproxy_core::ProxyFailurePolicy::Block,
         }
+    }
+
+    #[test]
+    fn windows_socket_reuse_after_failed_connect() {
+        use std::net::TcpListener;
+        use windows_sys::Win32::Networking::WinSock::{
+            AF_INET, INVALID_SOCKET, IPPROTO_TCP, SOCK_STREAM, closesocket, connect, socket,
+        };
+        let probe = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = probe.local_addr().unwrap();
+        drop(probe);
+        let s = unsafe { socket(AF_INET as i32, SOCK_STREAM, IPPROTO_TCP) };
+        assert_ne!(s, INVALID_SOCKET);
+        let mut buf = SockAddrBuf::zeroed();
+        let len = crate::sys::fill_sockaddr(&mut buf, addr.ip(), addr.port());
+        let rc1 = unsafe { connect(s, buf.as_sockaddr(), len) };
+        assert_eq!(rc1, SOCKET_ERROR, "closed port should refuse");
+        let _listener = TcpListener::bind(addr).expect("rebind same port");
+        let rc2 = unsafe { connect(s, buf.as_sockaddr(), len) };
+        let err2 = crate::sys::last_error();
+        unsafe { closesocket(s) };
+        assert_eq!(rc2, 0, "reconnect after failed connect failed with {err2}");
     }
 
     #[test]

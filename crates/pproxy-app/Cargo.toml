@@ -18,14 +18,17 @@ pproxy-core = { path = "../pproxy-core" }
 pproxy-injector = { path = "../pproxy-injector" }
 chrono.workspace = true
 png.workspace = true
+raw-window-handle = "0.6"
 serde.workspace = true
 serde_json.workspace = true
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Storage_FileSystem",
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
+    "Win32_UI_HiDpi",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

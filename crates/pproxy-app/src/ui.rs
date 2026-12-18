@@ -16,22 +16,30 @@ pub fn page_header(title: &str, subtitle: &str, actions: impl IntoElement, p: &P
         .gap(px(16.))
         .child(
             v_flex()
-                .gap(px(3.))
+                .flex_1()
+                .min_w_0()
+                .gap(px(2.))
                 .child(
                     div()
-                        .text_size(px(22.))
-                        .font_weight(FontWeight::BOLD)
+                        .text_size(px(21.))
+                        .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.fg)
                         .child(title.to_string()),
                 )
                 .child(
                     div()
-                        .text_sm()
+                        .text_size(px(12.5))
                         .text_color(p.muted_fg)
                         .child(subtitle.to_string()),
                 ),
         )
-        .child(h_flex().items_center().gap(px(8.)).child(actions))
+        .child(
+            h_flex()
+                .flex_none()
+                .items_center()
+                .gap(px(8.))
+                .child(actions),
+        )
 }
 
 pub fn card(p: &Palette) -> Div {
@@ -39,31 +47,28 @@ pub fn card(p: &Palette) -> Div {
         .bg(p.bg)
         .border_1()
         .border_color(p.border)
-        .rounded(px(14.))
+        .rounded(px(10.))
 }
 
-pub fn process_avatar(name: &str) -> Div {
+pub fn process_avatar(name: &str, p: &Palette) -> Div {
     let letter = name
         .chars()
         .next()
         .unwrap_or('?')
         .to_ascii_uppercase()
         .to_string();
-    let hash = name
-        .bytes()
-        .fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
-    let hue = (hash % 360) as f32;
-    let bg: Hsla = hsla(hue, 0.48, 0.52, 1.0);
     div()
-        .size(px(32.))
+        .size(px(30.))
         .flex_none()
-        .rounded(px(9.))
+        .rounded(px(7.))
+        .border_1()
+        .border_color(p.border)
         .flex()
         .items_center()
         .justify_center()
-        .bg(bg)
-        .text_color(hsla(0., 0., 1., 1.))
-        .text_sm()
+        .bg(p.field)
+        .text_color(p.muted_fg)
+        .text_size(px(12.))
         .font_weight(FontWeight::SEMIBOLD)
         .child(letter)
 }
@@ -72,7 +77,7 @@ pub fn chip(label: impl Into<SharedString>, color: Hsla, p: &Palette) -> Div {
     h_flex()
         .items_center()
         .gap(px(5.))
-        .px(px(8.))
+        .px(px(7.))
         .py(px(2.))
         .rounded(px(999.))
         .bg(p.soft(color))
@@ -87,9 +92,9 @@ pub fn neutral_chip(label: impl Into<SharedString>, p: &Palette) -> Div {
     h_flex()
         .items_center()
         .gap(px(5.))
-        .px(px(8.))
+        .px(px(7.))
         .py(px(2.))
-        .rounded(px(6.))
+        .rounded(px(5.))
         .bg(p.muted)
         .text_color(p.muted_fg)
         .text_size(px(11.))
@@ -142,7 +147,7 @@ pub fn modal_overlay(p: &Palette, width: f32, body: impl IntoElement) -> Div {
         .flex()
         .items_center()
         .justify_center()
-        .bg(hsla(0., 0., 0., 0.45))
+        .bg(hsla(0., 0., 0., 0.40))
         .occlude()
         .child(
             div()
@@ -153,8 +158,8 @@ pub fn modal_overlay(p: &Palette, width: f32, body: impl IntoElement) -> Div {
                 .bg(p.bg)
                 .border_1()
                 .border_color(p.border)
-                .rounded(px(16.))
-                .p(px(24.))
+                .rounded(px(12.))
+                .p(px(20.))
                 .child(body),
         )
 }

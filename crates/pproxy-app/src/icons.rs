@@ -188,8 +188,8 @@ fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Draws the PProxy brand icon (rounded indigo tile with a white route glyph)
-/// as an `HICON` for the window and system tray.
+/// Draws the PProxy brand icon (rounded emerald tile with a white route
+/// glyph) as an `HICON` for the window and system tray.
 pub fn create_brand_icon() -> Option<HICON> {
     const SIZE: i32 = 32;
     let (w, h, rgba) = render_brand_rgba(SIZE as u32);
@@ -286,10 +286,10 @@ fn render_brand_rgba(size: u32) -> (u32, u32, Vec<u8>) {
                 glyph = glyph.max(cov);
             }
             let alpha = bg_cov;
-            // Brand indigo (0x4f46e5) with glyph blended to white.
-            let r = (79.0 + (255.0 - 79.0) * glyph).round().clamp(0.0, 255.0) as u64;
-            let g = (70.0 + (255.0 - 70.0) * glyph).round().clamp(0.0, 255.0) as u64;
-            let b = (229.0 + (255.0 - 229.0) * glyph).round().clamp(0.0, 255.0) as u64;
+            // Emerald security tile (#059669) with a white route glyph.
+            let r = (5.0 + (255.0 - 5.0) * glyph).round().clamp(0.0, 255.0) as u64;
+            let g = (150.0 + (255.0 - 150.0) * glyph).round().clamp(0.0, 255.0) as u64;
+            let b = (105.0 + (255.0 - 105.0) * glyph).round().clamp(0.0, 255.0) as u64;
             let a = (alpha * 255.0).round().clamp(0.0, 255.0) as u64;
             // Each channel gets 16 bits so up to SS*SS samples fit without carry.
             let packed = (r << 48) | (g << 32) | (b << 16) | a;

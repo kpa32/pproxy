@@ -1,7 +1,6 @@
-//! MinHook installation and teardown for all WinSock / DNS detours.
+//! One-time MinHook installation for all WinSock / DNS detours.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use minhook::MinHook;
 use windows_sys::Win32::Networking::WinSock::{
@@ -24,8 +23,6 @@ unsafe fn proc_address(module: &str, proc_name: &str) -> Option<*mut c_void> {
     let proc = unsafe { GetProcAddress(handle, name.as_ptr() as *const u8) }?;
     Some(proc as *mut c_void)
 }
-
-static INSTALLED: AtomicBool = AtomicBool::new(false);
 
 macro_rules! create_api_hook {
     ($module:expr, $proc:literal, $detour:path, $ty:ty) => {{
@@ -76,12 +73,9 @@ unsafe fn find_connect_ex() -> Option<*mut c_void> {
     }
 }
 
-/// Create and enable every hook. On failure no hooks are enabled so the
+/// Create and enable every hook once. On failure no hooks are enabled so the
 /// target process behaves as if nothing happened (fail-open).
 pub fn install_hooks() -> Result<(), String> {
-    if INSTALLED.load(Ordering::SeqCst) {
-        return Ok(());
-    }
     let m = "ws2_32.dll";
 
     let connect = create_api_hook!(m, "connect", tcp::connect_detour, sys::FnConnect);
@@ -214,26 +208,5 @@ pub fn install_hooks() -> Result<(), String> {
 
     unsafe { MinHook::enable_all_hooks() }
         .map_err(|status| format!("启用 hooks 失败: {status:?}"))?;
-    INSTALLED.store(true, Ordering::SeqCst);
     Ok(())
-}
-
-/// Disable and remove all hooks. After this returns the target process uses
-/// only original WinSock functions again.
-pub fn uninstall_hooks() {
-    if !INSTALLED.swap(false, Ordering::SeqCst) {
-        return;
-    }
-    let result = std::panic::catch_unwind(|| unsafe {
-        let _ = MinHook::disable_all_hooks();
-        MinHook::uninitialize();
-    });
-    if result.is_err() {
-        // Never let cleanup panic escape into the injected thread.
-        crate::state::log_event(
-            pproxy_core::LogLevel::Warn,
-            pproxy_core::EventCategory::System,
-            "卸载 hooks 时发生内部错误",
-        );
-    }
 }

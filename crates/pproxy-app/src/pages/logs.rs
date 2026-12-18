@@ -6,19 +6,21 @@ use gpui_kit::component::button::Button;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use pproxy_core::LogLevel;
+use pproxy_core::{Language, LogLevel};
 
 use crate::app::PProxyApp;
+use crate::i18n::t;
 use crate::theme::Palette;
 use crate::ui;
 
 impl PProxyApp {
     pub fn render_logs(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = self.lang();
         let level_filters: [(Option<LogLevel>, &str); 4] = [
-            (None, "全部"),
-            (Some(LogLevel::Info), "信息"),
-            (Some(LogLevel::Warn), "警告"),
-            (Some(LogLevel::Error), "错误"),
+            (None, t(lang, "全部", "All")),
+            (Some(LogLevel::Info), t(lang, "信息", "Info")),
+            (Some(LogLevel::Warn), t(lang, "警告", "Warn")),
+            (Some(LogLevel::Error), t(lang, "错误", "Error")),
         ];
         let mut filter_buttons = Vec::new();
         for (index, (level, label)) in level_filters.into_iter().enumerate() {
@@ -36,7 +38,11 @@ impl PProxyApp {
             filter_buttons.push(button);
         }
 
-        let pause_label = if self.logs.paused { "继续" } else { "暂停" };
+        let pause_label = if self.logs.paused {
+            t(lang, "继续", "Resume")
+        } else {
+            t(lang, "暂停", "Pause")
+        };
         let pause_icon = if self.logs.paused {
             IconName::Play
         } else {
@@ -54,20 +60,24 @@ impl PProxyApp {
         let clear_btn = Button::new("log-clear")
             .outline()
             .small()
-            .label("清空")
+            .label(t(lang, "清空", "Clear"))
             .on_click(cx.listener(|this, _, _window, cx| this.clear_logs(cx)));
 
         let actions = h_flex()
             .items_center()
-            .gap(px(6.))
+            .gap(px(3.))
             .children(filter_buttons)
             .child(div().w(px(4.)))
             .child(pause_btn)
             .child(clear_btn);
 
         let header = ui::page_header(
-            "运行日志",
-            "注入、连接、DNS 与 UDP 代理事件（最新在上）",
+            t(lang, "运行日志", "Logs"),
+            t(
+                lang,
+                "注入、连接、DNS 与 UDP 代理事件（最新在上）",
+                "Injection, connection, DNS and UDP events (newest first)",
+            ),
             actions,
             p,
         );
@@ -78,7 +88,7 @@ impl PProxyApp {
         let shown = visible.len();
         let rows: Vec<AnyElement> = visible
             .iter()
-            .map(|entry| Self::log_row(entry, p).into_any_element())
+            .map(|entry| Self::log_row(entry, lang, p).into_any_element())
             .collect();
 
         let list: AnyElement = if rows.is_empty() {
@@ -90,14 +100,23 @@ impl PProxyApp {
                 .py(px(48.))
                 .child(
                     Icon::new(IconName::FileText)
-                        .with_size(px(26.))
+                        .with_size(px(24.))
                         .text_color(p.muted_fg),
                 )
-                .child(div().text_sm().text_color(p.muted_fg).child(if total == 0 {
-                    "暂无日志"
-                } else {
-                    "当前筛选条件下没有日志"
-                }))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(p.muted_fg)
+                        .child(if total == 0 {
+                            t(lang, "暂无日志", "No logs yet")
+                        } else {
+                            t(
+                                lang,
+                                "当前筛选条件下没有日志",
+                                "No logs match the current filter",
+                            )
+                        }),
+                )
                 .into_any_element()
         } else {
             v_flex().gap(px(1.)).children(rows).into_any_element()
@@ -105,8 +124,8 @@ impl PProxyApp {
 
         v_flex()
             .size_full()
-            .p(px(24.))
-            .gap(px(16.))
+            .p(px(22.))
+            .gap(px(12.))
             .child(header)
             .child(
                 ui::card(p)
@@ -121,7 +140,7 @@ impl PProxyApp {
                             .flex_1()
                             .min_h_0()
                             .overflow_y_scroll()
-                            .p(px(8.))
+                            .p(px(6.))
                             .child(list),
                     )
                     .child(
@@ -129,16 +148,23 @@ impl PProxyApp {
                             .flex_none()
                             .border_t_1()
                             .border_color(p.border)
-                            .px(px(16.))
-                            .py(px(8.))
+                            .px(px(14.))
+                            .py(px(7.))
                             .text_size(px(11.))
                             .text_color(p.muted_fg)
-                            .child(format!("显示 {shown} 条 · 共 {total} 条")),
+                            .child(match lang {
+                                Language::ZhCn => {
+                                    format!("显示 {shown} 条 · 共 {total} 条")
+                                }
+                                Language::En => {
+                                    format!("Showing {shown} of {total} entries")
+                                }
+                            }),
                     ),
             )
     }
 
-    fn log_row(entry: &pproxy_injector::LogEntry, p: &Palette) -> impl IntoElement {
+    fn log_row(entry: &pproxy_injector::LogEntry, lang: Language, p: &Palette) -> impl IntoElement {
         let time = chrono::DateTime::from_timestamp_millis(entry.timestamp_ms as i64)
             .map(|dt| {
                 dt.with_timezone(&chrono::Local)
@@ -147,16 +173,16 @@ impl PProxyApp {
             })
             .unwrap_or_else(|| "--:--:--".into());
         let (label, color) = match entry.level {
-            LogLevel::Info => ("信息", p.info),
-            LogLevel::Warn => ("警告", p.warning),
-            LogLevel::Error => ("错误", p.danger),
+            LogLevel::Info => (t(lang, "信息", "INFO"), p.info),
+            LogLevel::Warn => (t(lang, "警告", "WARN"), p.warning),
+            LogLevel::Error => (t(lang, "错误", "ERROR"), p.danger),
         };
         h_flex()
             .items_start()
             .gap(px(8.))
             .px(px(8.))
             .py(px(5.))
-            .rounded(px(8.))
+            .rounded(px(6.))
             .hover(|style| style.bg(p.list_hover))
             .child(
                 div()
@@ -169,9 +195,9 @@ impl PProxyApp {
             )
             .child(
                 div()
-                    .w(px(30.))
+                    .w(px(42.))
                     .flex_none()
-                    .text_size(px(11.))
+                    .text_size(px(10.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(color)
                     .child(label),
@@ -184,7 +210,7 @@ impl PProxyApp {
                         .truncate()
                         .px(px(6.))
                         .py(px(1.))
-                        .rounded(px(5.))
+                        .rounded(px(4.))
                         .bg(p.muted)
                         .text_size(px(10.5))
                         .text_color(p.muted_fg)

@@ -59,16 +59,24 @@ Start-Sleep -Milliseconds $WaitMs
 [PProxyWin32]::SetForegroundWindow($handle) | Out-Null
 Start-Sleep -Milliseconds 400
 
+$client = New-Object PProxyWin32+RECT
+[PProxyWin32]::GetClientRect($handle, [ref]$client) | Out-Null
+$origin = New-Object PProxyWin32+POINT
+$origin.X = 0; $origin.Y = 0
+[PProxyWin32]::ClientToScreen($handle, [ref]$origin) | Out-Null
 $rect = New-Object PProxyWin32+RECT
-[PProxyWin32]::GetWindowRect($handle, [ref]$rect) | Out-Null
+$rect.Left = $origin.X
+$rect.Top = $origin.Y
+$rect.Right = $origin.X + ($client.Right - $client.Left)
+$rect.Bottom = $origin.Y + ($client.Bottom - $client.Top)
 $w = $rect.Right - $rect.Left
 $h = $rect.Bottom - $rect.Top
 
 # Sidebar navigation item positions relative to the window, measured from
 # the rendered layout (works at any DPI scale).
 function NavPoint([int]$index) {
-    $x = [int]($rect.Left + $w * 0.098)
-    $y = [int]($rect.Top + $h * (0.261 + 0.0654 * $index))
+    $x = [int]($rect.Left + $w * 0.093)
+    $y = [int]($rect.Top + $h * (0.234 + 0.054 * $index))
     return @($x, $y)
 }
 if ($NavIndex -ge 0) {
@@ -86,6 +94,8 @@ foreach ($click in $Clicks) {
     Click-At ([int]($rect.Left + $w * $fx)) ([int]($rect.Top + $h * $fy))
 }
 # Give async UI work (probe, dialog transitions) time to settle before capture.
+# Move the cursor off the window so hover styles do not show in screenshots.
+[PProxyWin32]::SetCursorPos(0, 0) | Out-Null
 Start-Sleep -Milliseconds 900
 
 $outDir = Split-Path -Parent $OutFile

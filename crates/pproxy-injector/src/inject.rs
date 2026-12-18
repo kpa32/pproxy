@@ -27,7 +27,6 @@ use crate::process::{Arch, arch_of_pid, current_pid, module_base, process_info};
 use crate::winutil::{to_wide, win_error};
 
 const INJECT_TIMEOUT: Duration = Duration::from_secs(15);
-const EJECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, thiserror::Error)]
 pub enum InjectError {
@@ -68,6 +67,9 @@ pub struct Injection {
     pub dll_name: String,
     /// Remote base address of the loaded DLL (0 if the module snapshot raced).
     pub module_base: usize,
+    /// True when the hook DLL was already resident in the target and no
+    /// `LoadLibraryW` call was needed.
+    pub already_loaded: bool,
 }
 
 static WOW64_APIS: Mutex<Option<RemoteApis>> = Mutex::new(None);
@@ -212,6 +214,23 @@ pub fn inject_dll_with_helper(
     if !canonical.is_file() {
         return Err(InjectError::DllNotFound(canonical.display().to_string()));
     }
+    let file_name = canonical
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| dll_file_name(arch).to_string());
+
+    // Inject at most once per target process: if the module is already
+    // resident, reuse it instead of bumping the LoadLibrary refcount.
+    if let Some(base) = module_base(pid, &file_name) {
+        return Ok(Injection {
+            pid,
+            arch,
+            dll_name: file_name,
+            module_base: base,
+            already_loaded: true,
+        });
+    }
+
     let apis = resolve_remote_apis_with(arch, wow64_helper)?;
 
     let access = PROCESS_CREATE_THREAD
@@ -302,10 +321,6 @@ pub fn inject_dll_with_helper(
             return Err(InjectError::LoadLibraryFailed(unsafe { GetLastError() }));
         }
 
-        let file_name = canonical
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| dll_file_name(arch).to_string());
         // Verify the module actually appeared in the target; retry briefly
         // because the loader may still be finishing the mapping.
         let mut base = 0usize;
@@ -323,8 +338,9 @@ pub fn inject_dll_with_helper(
         Ok(Injection {
             pid,
             arch,
-            dll_name: file_name,
+            dll_name: file_name.clone(),
             module_base: base,
+            already_loaded: false,
         })
     })();
 
@@ -335,77 +351,6 @@ pub fn inject_dll_with_helper(
         unsafe { VirtualFreeEx(process.0, remote_buf, 0, MEM_RELEASE) };
     }
     result
-}
-
-/// Eject a previously injected hook DLL by calling `FreeLibrary` in the target
-/// process. Returns `Ok(false)` when the module is not loaded.
-pub fn eject_dll(pid: u32, arch: Arch, dll_name: &str) -> Result<bool, InjectError> {
-    eject_dll_with_helper(pid, arch, dll_name, None)
-}
-
-/// Like [`eject_dll`], with an optional explicit WOW64 helper executable.
-pub fn eject_dll_with_helper(
-    pid: u32,
-    arch: Arch,
-    dll_name: &str,
-    wow64_helper: Option<&Path>,
-) -> Result<bool, InjectError> {
-    let Some(base) = module_base(pid, dll_name) else {
-        return Ok(false);
-    };
-    let apis = resolve_remote_apis_with(arch, wow64_helper)?;
-    let access = PROCESS_CREATE_THREAD
-        | PROCESS_VM_OPERATION
-        | PROCESS_VM_WRITE
-        | PROCESS_VM_READ
-        | PROCESS_QUERY_INFORMATION;
-    let process = unsafe { OpenProcess(access, 0, pid) };
-    if process.is_null() {
-        return Err(InjectError::OpenProcess(pid, unsafe { GetLastError() }));
-    }
-    let process = HandleGuard(process);
-    let start: LPTHREAD_START_ROUTINE =
-        unsafe { std::mem::transmute(apis.free_library_w as *const c_void) };
-    let thread = unsafe {
-        CreateRemoteThread(
-            process.0,
-            std::ptr::null(),
-            0,
-            start,
-            base as *const c_void,
-            0,
-            std::ptr::null_mut(),
-        )
-    };
-    if thread.is_null() {
-        return Err(InjectError::Remote(win_error(
-            "CreateRemoteThread(FreeLibrary)",
-            unsafe { GetLastError() },
-        )));
-    }
-    let thread = HandleGuard(thread);
-    let wait = unsafe { WaitForSingleObject(thread.0, EJECT_TIMEOUT.as_millis() as u32) };
-    if wait == WAIT_TIMEOUT {
-        return Err(InjectError::Timeout);
-    }
-    let mut exit_code: u32 = 0;
-    if unsafe { GetExitCodeThread(thread.0, &mut exit_code) } == 0 {
-        return Err(InjectError::Remote(win_error(
-            "GetExitCodeThread",
-            unsafe { GetLastError() },
-        )));
-    }
-    if exit_code == 0 {
-        return Err(InjectError::Remote(
-            "FreeLibrary 在目标进程中返回 FALSE".into(),
-        ));
-    }
-    // Give the loader a short moment to unmap the module.
-    let deadline = Instant::now() + Duration::from_millis(500);
-    while module_base(pid, dll_name).is_some() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    Ok(module_base(pid, dll_name).is_none())
 }
 
 /// Sanity helper used by tests and logging: current process name.

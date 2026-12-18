@@ -8,7 +8,11 @@
 //!   one tcp <host> <port>                      resolve + TCP connect + echo "ping"
 //!   one udp <host|ip> <port>                   connect + UDP echo "ping" -> "pong"
 //!   two tcp <h1> <p1> <h2> <p2>                two sequential TCP operations with
-//!                                              READY / READY2 barriers (uninject test)
+//!                                              READY / READY2 barriers
+//!   multi tcp <h1> <p1> ...                    N sequential TCP operations; each
+//!                                              step is driven by a `go` line and
+//!                                              prints `RESULT<n>` followed by a new
+//!                                              `READY` barrier
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
@@ -22,7 +26,7 @@ fn main() {
 fn run() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(mode) = args.first().map(String::as_str) else {
-        eprintln!("usage: pproxy-test-target <one|two> ...");
+        eprintln!("usage: pproxy-test-target <one|two|multi> ...");
         return 2;
     };
     println!("READY");
@@ -66,6 +70,32 @@ fn run() -> i32 {
             let (ok2, detail2) = tcp_echo(&args[4], args[5].parse::<u16>().unwrap_or(0));
             println!("RESULT2 {} {detail2}", if ok2 { "OK" } else { "FAIL" });
             let _ = std::io::stdout().flush();
+            0
+        }
+        "multi" => {
+            let targets = &args[2..];
+            if args.len() < 4 || args[1] != "tcp" || !targets.len().is_multiple_of(2) {
+                eprintln!("usage: multi tcp <h1> <p1> [<h2> <p2> ...]");
+                return 2;
+            }
+            let count = targets.len() / 2;
+            for index in 0..count {
+                if !wait_go(&mut stdin) {
+                    return 1;
+                }
+                let host = &targets[index * 2];
+                let port = targets[index * 2 + 1].parse::<u16>().unwrap_or(0);
+                let (ok, detail) = tcp_echo(host, port);
+                println!(
+                    "RESULT{} {} {detail}",
+                    index + 1,
+                    if ok { "OK" } else { "FAIL" }
+                );
+                if index + 1 < count {
+                    println!("READY");
+                }
+                let _ = std::io::stdout().flush();
+            }
             0
         }
         _ => {
@@ -136,7 +166,7 @@ fn udp_echo(host: &str, port: u16) -> (bool, String) {
             None => return (false, "resolve: failed".into()),
         },
     };
-    let socket = match UdpSocket::bind("127.0.0.1:0") {
+    let socket = match UdpSocket::bind("0.0.0.0:0") {
         Ok(socket) => socket,
         Err(err) => return (false, format!("bind: {err}")),
     };

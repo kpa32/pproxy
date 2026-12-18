@@ -2,6 +2,7 @@
 //! cleans up on drop so tests never leave background processes behind.
 
 use std::io::{BufRead, BufReader, Write};
+use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -133,6 +134,18 @@ pub fn x86_test_target_path() -> PathBuf {
         "pproxy-test-target.exe",
         "cargo build -p pproxy-testkit --bin pproxy-test-target --target i686-pc-windows-msvc",
     )
+}
+
+/// Resolve the machine's non-loopback LAN IPv4 used to exercise proxied routes
+/// in tests (127.0.0.0/8 is always bypassed by the hook). UDP connect only
+/// performs a route lookup; no packets are sent.
+pub fn local_lan_ipv4() -> Option<Ipv4Addr> {
+    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("8.8.8.8:80").ok()?;
+    match socket.local_addr().ok()?.ip() {
+        IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_link_local() => Some(ip),
+        _ => None,
+    }
 }
 
 /// Poll `cond` until it returns true or `timeout` elapses.

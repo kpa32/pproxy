@@ -132,11 +132,49 @@ pub enum ThemePreference {
     Dark,
 }
 
+/// UI and log language.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Language {
+    #[default]
+    ZhCn,
+    En,
+}
+
+impl Language {
+    /// BCP-47 style code, also used for `README.<code>.md`.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::ZhCn => "zh-CN",
+            Self::En => "en",
+        }
+    }
+}
+
+/// What the hook does with a proxied connection when the upstream proxy is
+/// unreachable (connect error / handshake timeout).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyFailurePolicy {
+    /// Fail closed: return an error / drop traffic; never connect directly.
+    #[default]
+    Block,
+    /// Fail open: fall back to a direct local connection (with a cooldown
+    /// before retrying the proxy on a later connection).
+    Direct,
+}
+
 /// Behaviour switches that control how the hook handles traffic.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub theme: ThemePreference,
+    /// Language used by the desktop UI and log messages.
+    #[serde(default)]
+    pub language: Language,
+    /// Behaviour when the upstream proxy is unreachable.
+    #[serde(default)]
+    pub proxy_failure: ProxyFailurePolicy,
     /// Resolve hostnames through the proxy (fake-IP + SOCKS5 domain / HTTP
     /// CONNECT authority) so DNS queries never leak to the local resolver.
     pub remote_dns: bool,
@@ -152,6 +190,8 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: ThemePreference::System,
+            language: Language::ZhCn,
+            proxy_failure: ProxyFailurePolicy::Block,
             remote_dns: true,
             proxy_udp: true,
             bypass_lan: true,
@@ -322,17 +362,15 @@ pub fn next_profile_id() -> String {
     format!("p-{:x}{:04x}", nanos, counter & 0xffff)
 }
 
-/// `%APPDATA%\PProxy` on Windows, falling back to a local directory.
+/// `~/.pproxy` (using `USERPROFILE` on Windows, then `HOME`), falling back
+/// to a relative `.pproxy` directory.
 pub fn default_config_dir() -> PathBuf {
-    if let Some(appdata) = std::env::var_os("APPDATA")
-        && !appdata.is_empty()
-    {
-        return PathBuf::from(appdata).join("PProxy");
-    }
-    if let Some(home) = std::env::var_os("HOME")
-        && !home.is_empty()
-    {
-        return PathBuf::from(home).join(".config").join("pproxy");
+    for key in ["USERPROFILE", "HOME"] {
+        if let Some(home) = std::env::var_os(key)
+            && !home.is_empty()
+        {
+            return PathBuf::from(home).join(".pproxy");
+        }
     }
     PathBuf::from(".pproxy")
 }
@@ -358,6 +396,33 @@ mod tests {
         assert!(cfg.settings.remote_dns);
         assert!(cfg.settings.proxy_udp);
         assert!(cfg.settings.bypass_lan);
+        assert_eq!(cfg.settings.proxy_failure, ProxyFailurePolicy::Block);
+        assert_eq!(cfg.settings.language, Language::ZhCn);
+    }
+
+    #[test]
+    fn missing_policy_and_language_fields_default_safely() {
+        let cfg: Config = serde_json::from_str(r#"{"schema_version": 1}"#).unwrap();
+        assert_eq!(cfg.settings.proxy_failure, ProxyFailurePolicy::Block);
+        assert_eq!(cfg.settings.language, Language::ZhCn);
+        assert!(cfg.settings.remote_dns);
+    }
+
+    #[test]
+    fn default_config_dir_is_dot_pproxy() {
+        let dir = default_config_dir();
+        assert_eq!(
+            dir.file_name().and_then(|name| name.to_str()),
+            Some(".pproxy"),
+            "unexpected config dir: {}",
+            dir.display()
+        );
+        assert_eq!(
+            default_config_path()
+                .file_name()
+                .and_then(|name| name.to_str()),
+            Some("config.json")
+        );
     }
 
     #[test]

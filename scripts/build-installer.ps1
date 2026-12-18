@@ -33,13 +33,16 @@ $candidates = @()
 if ($Iscc) { $candidates += $Iscc }
 $cmd = Get-Command iscc -ErrorAction SilentlyContinue
 if ($cmd) { $candidates += $cmd.Source }
-$candidates += @(
-    "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
-    "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
-)
+foreach ($rootDir in @("${env:ProgramFiles(x86)}", "$env:ProgramFiles")) {
+    if ($rootDir -and (Test-Path $rootDir)) {
+        Get-ChildItem -Path $rootDir -Filter "Inno Setup*" -Directory -ErrorAction SilentlyContinue |
+            Sort-Object Name -Descending |
+            ForEach-Object { $candidates += (Join-Path $_.FullName "ISCC.exe") }
+    }
+}
 $isccExe = $candidates | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
 if (-not $isccExe) {
-    throw "ISCC.exe (Inno Setup 6) not found. Install with: choco install innosetup --no-progress -y"
+    throw "ISCC.exe (Inno Setup) not found. Install with: choco install innosetup --no-progress -y"
 }
 
 $out = Join-Path $root "dist/PProxy-$Version-windows-x64-setup.exe"
@@ -49,6 +52,7 @@ if (Test-Path $out) { Remove-Item -Force $out }
     "/DMyAppVersion=$Version" `
     "/DStageDir=$stage" `
     "/DSetupIcon=$(Join-Path $root 'crates/pproxy-app/assets/pproxy.ico')" `
+    "/DLangFile=$(Join-Path $root 'packaging/inno/ChineseSimplified.isl')" `
     (Join-Path $root "packaging/inno/pproxy.iss")
 if ($LASTEXITCODE -ne 0) { throw "Inno Setup build failed" }
 

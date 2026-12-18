@@ -5,15 +5,16 @@
 //! and for the WOW64 test the 32-bit hook DLL, WOW64 helper and test target
 //! must be built as well (see docs/TESTING.md).
 
+use std::net::SocketAddr;
 use std::path::Path;
 use std::time::Duration;
 
-use pproxy_core::{ProxyProfile, ProxyProtocol};
+use pproxy_core::{ProxyFailurePolicy, ProxyProfile, ProxyProtocol};
 use pproxy_injector::process::{Arch, module_base, process_info};
 use pproxy_injector::{Engine, EngineOptions, SessionState};
 use pproxy_testkit::harness::{
-    TargetProcess, TempDir, hook_dll_path_for_tests, wait_until, x86_hook_dll_path_for_tests,
-    x86_test_target_path, x86_wow64_helper_path_for_tests,
+    TargetProcess, TempDir, hook_dll_path_for_tests, local_lan_ipv4, wait_until,
+    x86_hook_dll_path_for_tests, x86_test_target_path, x86_wow64_helper_path_for_tests,
 };
 use pproxy_testkit::mock_proxy::{MockConfig, MockProxy, ProxyEvent};
 
@@ -48,6 +49,36 @@ fn add_socks5(engine: &Engine, mock: &MockProxy, user: &str, pass: &str) -> Stri
             pass,
         ))
         .expect("add socks5 profile")
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn add_socks5_at(engine: &Engine, port: u16, user: &str, pass: &str) -> String {
+    engine
+        .add_profile(ProxyProfile::new(
+            "mock-socks5",
+            ProxyProtocol::Socks5,
+            "127.0.0.1",
+            port,
+            user,
+            pass,
+        ))
+        .expect("add socks5 profile")
+}
+
+fn configure_failure_policy(engine: &Engine, policy: ProxyFailurePolicy) {
+    let mut settings = engine.config().settings;
+    settings.proxy_failure = policy;
+    // Route LAN addresses through the proxy so a local echo server can be
+    // used to observe whether the hook fell back to a direct connection.
+    settings.bypass_lan = false;
+    engine.set_settings(settings).unwrap();
 }
 
 fn add_http(engine: &Engine, mock: &MockProxy, user: &str, pass: &str) -> String {
@@ -273,8 +304,8 @@ fn socks5_udp_with_remote_dns() {
 }
 
 #[test]
-fn stop_process_unhooks_and_unloads_dll() {
-    let dir = TempDir::new("uninject");
+fn stop_disables_and_enable_resumes_without_reinjecting() {
+    let dir = TempDir::new("disable-enable");
     let mock = MockProxy::start(MockConfig::default()).unwrap();
     let engine = engine_with(&dir, false);
     let profile_id = add_socks5(&engine, &mock, "", "");
@@ -282,12 +313,14 @@ fn stop_process_unhooks_and_unloads_dll() {
     let mut target = TargetProcess::spawn(
         Path::new(target_exe()),
         &[
-            "two",
+            "multi",
             "tcp",
             "first-e2e.invalid",
             "9001",
             "second-e2e.invalid",
             "9002",
+            "third-e2e.invalid",
+            "9003",
         ],
     )
     .unwrap();
@@ -303,44 +336,155 @@ fn stop_process_unhooks_and_unloads_dll() {
         "unexpected result1: {result1}\nlogs:\n{:#?}",
         engine.logs_since(0)
     );
-    target.expect_line(READY_TIMEOUT, "READY2").unwrap();
-    assert!(
-        module_base(target.pid(), HOOK_MODULE).is_some(),
-        "hook DLL should be loaded while proxying"
-    );
+    target.expect_line(READY_TIMEOUT, "READY").unwrap();
+    let base = module_base(target.pid(), HOOK_MODULE).expect("hook DLL loaded while proxying");
 
-    // Stop: the hook must unload itself and restore original WinSock.
+    // Stop: pause proxying, but the hook DLL stays resident (inject once).
     engine.stop_process(target.pid()).unwrap();
-    assert!(
-        module_base(target.pid(), HOOK_MODULE).is_none(),
-        "hook DLL should be unloaded after stop_process"
+    assert_eq!(
+        engine.session(target.pid()).map(|s| s.state),
+        Some(SessionState::Disabled)
     );
-    assert!(wait_for_log(&engine, "已停止代理并卸载 hook"));
+    assert_eq!(
+        module_base(target.pid(), HOOK_MODULE),
+        Some(base),
+        "stopping must keep the hook DLL resident"
+    );
 
-    // Second operation must bypass the (now removed) hook and fail locally
-    // because `second-e2e.invalid` cannot be resolved without remote DNS.
+    // Second operation must bypass the paused hook and fail locally because
+    // `second-e2e.invalid` cannot be resolved without remote DNS.
     target.send_line("go").unwrap();
     let result2 = target.next_line(RESULT_TIMEOUT).unwrap();
     assert!(
         result2.starts_with("RESULT2 FAIL"),
-        "expected failure after unhook, got: {result2}"
+        "expected failure after disable, got: {result2}"
+    );
+    target.expect_line(READY_TIMEOUT, "READY").unwrap();
+
+    // Enable again: reuses the existing resident hook, no second injection.
+    engine.inject_process(target.pid(), &profile_id).unwrap();
+    wait_active(&engine, target.pid()).unwrap();
+    assert_eq!(
+        module_base(target.pid(), HOOK_MODULE),
+        Some(base),
+        "re-enabling must reuse the same loaded module"
+    );
+    target.send_line("go").unwrap();
+    let result3 = target.next_line(RESULT_TIMEOUT).unwrap();
+    assert!(
+        result3.starts_with("RESULT3 OK"),
+        "unexpected result3: {result3}\nlogs:\n{:#?}",
+        engine.logs_since(0)
     );
     let status = target.wait_exit(Duration::from_secs(5)).unwrap();
     assert!(status.success());
 
+    let connects: Vec<String> = mock
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            ProxyEvent::Socks5Connect { target } => Some(target),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        connects,
+        vec![
+            "first-e2e.invalid:9001".to_string(),
+            "third-e2e.invalid:9003".to_string()
+        ],
+        "only enabled operations may reach the proxy"
+    );
+}
+
+/// A resident hook keeps proxying with its last config when PProxy exits, and
+/// a fresh engine attaches to it again without injecting another time.
+#[test]
+fn engine_reattaches_to_resident_hook_after_restart() {
+    let dir = TempDir::new("reattach");
+    let mock = MockProxy::start(MockConfig::default()).unwrap();
+    let mut target = TargetProcess::spawn(
+        Path::new(target_exe()),
+        &[
+            "multi",
+            "tcp",
+            "before-restart.invalid",
+            "9001",
+            "while-detached.invalid",
+            "9002",
+            "after-reattach.invalid",
+            "9003",
+        ],
+    )
+    .unwrap();
+    target.expect_line(READY_TIMEOUT, "READY").unwrap();
+
+    let engine1 = engine_with(&dir, false);
+    let profile_id = add_socks5(&engine1, &mock, "", "");
+    engine1.inject_process(target.pid(), &profile_id).unwrap();
+    wait_active(&engine1, target.pid()).unwrap();
+    let base = module_base(target.pid(), HOOK_MODULE).expect("hook DLL loaded");
+
+    target.send_line("go").unwrap();
+    let result1 = target.next_line(RESULT_TIMEOUT).unwrap();
+    assert!(
+        result1.starts_with("RESULT1 OK"),
+        "unexpected result1: {result1}\nlogs:\n{:#?}",
+        engine1.logs_since(0)
+    );
+    target.expect_line(READY_TIMEOUT, "READY").unwrap();
+
+    // Simulate PProxy exiting / crashing: pipes close, hook stays resident.
+    engine1.shutdown();
+    drop(engine1);
+
+    // While no PProxy is connected, the resident hook keeps its last config.
+    target.send_line("go").unwrap();
+    let result2 = target.next_line(RESULT_TIMEOUT).unwrap();
+    assert!(
+        result2.starts_with("RESULT2 OK"),
+        "resident hook should stay active while PProxy is gone: {result2}"
+    );
+    target.expect_line(READY_TIMEOUT, "READY").unwrap();
+
+    // A new PProxy instance loads the same config and reattaches.
+    let engine2 = engine_with(&dir, false);
+    engine2.discover_existing_sessions();
+    wait_active(&engine2, target.pid()).unwrap();
+    assert_eq!(
+        module_base(target.pid(), HOOK_MODULE),
+        Some(base),
+        "reattaching must not reload the hook DLL"
+    );
+
+    target.send_line("go").unwrap();
+    let result3 = target.next_line(RESULT_TIMEOUT).unwrap();
+    assert!(
+        result3.starts_with("RESULT3 OK"),
+        "unexpected result3: {result3}\nlogs:\n{:#?}",
+        engine2.logs_since(0)
+    );
+    let status = target.wait_exit(Duration::from_secs(5)).unwrap();
+    assert!(status.success());
+    assert!(
+        wait_until(Duration::from_secs(5), || engine2
+            .session(target.pid())
+            .is_none()),
+        "session should be cleaned up after process exit"
+    );
     let connects = mock
         .events()
         .into_iter()
         .filter(|e| matches!(e, ProxyEvent::Socks5Connect { .. }))
         .count();
-    assert_eq!(connects, 1, "only the first operation may reach the proxy");
+    assert_eq!(connects, 3);
 }
 
 /// 32-bit (WOW64) target: resolves the 32-bit kernel32 exports through the
-/// helper, injects the x86 hook DLL, proxies traffic, then gracefully unloads
-/// the DLL on stop via the 32-bit `FreeLibrary` address.
+/// helper, injects the x86 hook DLL, proxies traffic, disables/enables via the
+/// resident hook without unloading it.
 #[test]
-fn wow64_x86_target_injects_proxies_and_unloads() {
+fn wow64_x86_target_injects_proxies_and_toggles_without_unload() {
     let dir = TempDir::new("wow64");
     let mock = MockProxy::start(MockConfig::default()).unwrap();
     let engine = Engine::new(EngineOptions {
@@ -358,12 +502,14 @@ fn wow64_x86_target_injects_proxies_and_unloads() {
     let mut target = TargetProcess::spawn(
         &x86_test_target_path(),
         &[
-            "two",
+            "multi",
             "tcp",
             "wow64-first.invalid",
             "9001",
             "wow64-second.invalid",
             "9002",
+            "wow64-third.invalid",
+            "9003",
         ],
     )
     .unwrap();
@@ -373,10 +519,7 @@ fn wow64_x86_target_injects_proxies_and_unloads() {
 
     engine.inject_process(target.pid(), &profile_id).unwrap();
     wait_active(&engine, target.pid()).unwrap();
-    assert!(
-        module_base(target.pid(), HOOK_MODULE).is_some(),
-        "x86 hook DLL should be loaded into the WOW64 target"
-    );
+    let base = module_base(target.pid(), HOOK_MODULE).expect("x86 hook DLL loaded");
 
     target.send_line("go").unwrap();
     let result1 = match target.next_line(RESULT_TIMEOUT) {
@@ -388,36 +531,46 @@ fn wow64_x86_target_injects_proxies_and_unloads() {
         "unexpected result1: {result1}\nlogs:\n{:#?}",
         engine.logs_since(0)
     );
-    target.expect_line(READY_TIMEOUT, "READY2").unwrap();
+    target.expect_line(READY_TIMEOUT, "READY").unwrap();
 
     engine.stop_process(target.pid()).unwrap();
-    assert!(
-        module_base(target.pid(), HOOK_MODULE).is_none(),
-        "x86 hook DLL should be unloaded after stop_process"
+    assert_eq!(
+        engine.session(target.pid()).map(|s| s.state),
+        Some(SessionState::Disabled)
+    );
+    assert_eq!(
+        module_base(target.pid(), HOOK_MODULE),
+        Some(base),
+        "x86 hook DLL must stay loaded after stop_process"
     );
 
     target.send_line("go").unwrap();
     let result2 = target.next_line(RESULT_TIMEOUT).unwrap();
     assert!(
         result2.starts_with("RESULT2 FAIL"),
-        "expected failure after unhook, got: {result2}"
+        "expected failure after disable, got: {result2}"
+    );
+    target.expect_line(READY_TIMEOUT, "READY").unwrap();
+
+    engine.inject_process(target.pid(), &profile_id).unwrap();
+    wait_active(&engine, target.pid()).unwrap();
+    assert_eq!(module_base(target.pid(), HOOK_MODULE), Some(base));
+
+    target.send_line("go").unwrap();
+    let result3 = target.next_line(RESULT_TIMEOUT).unwrap();
+    assert!(
+        result3.starts_with("RESULT3 OK"),
+        "unexpected result3: {result3}\nlogs:\n{:#?}",
+        engine.logs_since(0)
     );
     let status = target.wait_exit(Duration::from_secs(5)).unwrap();
     assert!(status.success());
-    assert!(
-        mock.events().iter().any(|e| matches!(
-            e,
-            ProxyEvent::Socks5Connect { target } if target == "wow64-first.invalid:9001"
-        )),
-        "events: {:?}",
-        mock.events()
-    );
     let connects = mock
         .events()
         .into_iter()
         .filter(|e| matches!(e, ProxyEvent::Socks5Connect { .. }))
         .count();
-    assert_eq!(connects, 1, "only the first operation may reach the proxy");
+    assert_eq!(connects, 2, "first and third operations reach the proxy");
 }
 
 #[test]
@@ -459,7 +612,7 @@ fn remote_dns_disabled_leaves_resolution_local() {
 }
 
 #[test]
-fn auto_inject_rule_injects_matching_process() {
+fn auto_inject_rule_injects_once_and_does_not_reenable_paused_process() {
     let dir = TempDir::new("auto-inject");
     let mock = MockProxy::start(MockConfig::default()).unwrap();
     let engine = engine_with(&dir, true);
@@ -474,28 +627,428 @@ fn auto_inject_rule_injects_matching_process() {
     let watch_name = copied.file_name().unwrap().to_string_lossy().to_string();
     engine.upsert_rule(&watch_name, &profile_id, true).unwrap();
 
-    let mut target =
-        TargetProcess::spawn(&copied, &["one", "tcp", "auto-e2e.invalid", "9001"]).unwrap();
+    let mut target = TargetProcess::spawn(
+        &copied,
+        &[
+            "multi",
+            "tcp",
+            "auto-e2e.invalid",
+            "9001",
+            "auto-e2e-paused.invalid",
+            "9002",
+        ],
+    )
+    .unwrap();
     target.expect_line(READY_TIMEOUT, "READY").unwrap();
     // No manual inject call: the watcher should pick up the rule.
     wait_active(&engine, target.pid()).unwrap();
 
+    // Several watcher ticks must not inject the same process again.
+    std::thread::sleep(Duration::from_millis(600));
+    let inject_logs = |engine: &Engine| {
+        engine
+            .logs_since(0)
+            .into_iter()
+            .filter(|entry| entry.message.contains("自动注入 hook"))
+            .count()
+    };
+    assert_eq!(
+        inject_logs(&engine),
+        1,
+        "watcher must inject exactly once: {:#?}",
+        engine.logs_since(0)
+    );
+
     target.send_line("go").unwrap();
     let result = target.next_line(RESULT_TIMEOUT).unwrap();
     assert!(
-        result.starts_with("RESULT OK"),
+        result.starts_with("RESULT1 OK"),
         "unexpected result: {result}\nlogs:\n{:#?}",
+        engine.logs_since(0)
+    );
+    target.expect_line(READY_TIMEOUT, "READY").unwrap();
+    let base = module_base(target.pid(), HOOK_MODULE).expect("hook DLL loaded");
+
+    // Pausing must stick even though the auto-inject rule still matches the
+    // running process (the resident session is skipped by the watcher).
+    engine.stop_process(target.pid()).unwrap();
+    assert_eq!(
+        engine.session(target.pid()).map(|s| s.state),
+        Some(SessionState::Disabled)
+    );
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(
+        engine.session(target.pid()).map(|s| s.state),
+        Some(SessionState::Disabled),
+        "watcher must not auto-resume a paused process"
+    );
+    assert_eq!(inject_logs(&engine), 1);
+    assert_eq!(module_base(target.pid(), HOOK_MODULE), Some(base));
+
+    target.send_line("go").unwrap();
+    let result2 = target.next_line(RESULT_TIMEOUT).unwrap();
+    assert!(
+        result2.starts_with("RESULT2 FAIL"),
+        "paused process should bypass the proxy: {result2}"
+    );
+    let status = target.wait_exit(Duration::from_secs(5)).unwrap();
+    assert!(status.success());
+    let connects: Vec<String> = mock
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            ProxyEvent::Socks5Connect { target } => Some(target),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(connects, vec!["auto-e2e.invalid:9001".to_string()]);
+}
+
+const FAILURE_COOLDOWN_WAIT: Duration = Duration::from_millis(5_300);
+
+#[test]
+fn block_policy_blocks_when_proxy_offline_and_recovers_without_reinject() {
+    let dir = TempDir::new("policy-block");
+    let proxy_port = free_port();
+    let lan = local_lan_ipv4().expect("non-loopback LAN IPv4");
+    let lan_text = lan.to_string();
+    let dest_port = free_port();
+    let dest_port_text = dest_port.to_string();
+    let dest = format!("{lan}:{dest_port}");
+    let engine = engine_with(&dir, false);
+    let profile_id = add_socks5_at(&engine, proxy_port, "", "");
+    configure_failure_policy(&engine, ProxyFailurePolicy::Block);
+
+    let mut target = TargetProcess::spawn(
+        Path::new(target_exe()),
+        &[
+            "multi",
+            "tcp",
+            &lan_text,
+            &dest_port_text,
+            &lan_text,
+            &dest_port_text,
+            &lan_text,
+            &dest_port_text,
+        ],
+    )
+    .unwrap();
+    target.expect_line(READY_TIMEOUT, "READY").unwrap();
+    engine.inject_process(target.pid(), &profile_id).unwrap();
+    wait_active(&engine, target.pid()).unwrap();
+    let base = module_base(target.pid(), HOOK_MODULE).expect("hook loaded");
+
+    target.send_line("go").unwrap();
+    let result1 = target.next_line(RESULT_TIMEOUT).unwrap();
+    assert!(
+        result1.starts_with("RESULT1 FAIL"),
+        "block policy must fail when proxy is offline: {result1}\nlogs:\n{:#?}",
+        engine.logs_since(0)
+    );
+    target.expect_line(READY_TIMEOUT, "READY").unwrap();
+    assert!(
+        wait_for_log(&engine, "已阻断连接"),
+        "expected block log:\n{:#?}",
+        engine.logs_since(0)
+    );
+    assert!(
+        !engine
+            .logs_since(0)
+            .iter()
+            .any(|entry| entry.message.contains("回退直连")),
+        "block policy must never log a direct fallback:\n{:#?}",
+        engine.logs_since(0)
+    );
+
+    // The proxy comes back on the same port. After the failure cooldown the
+    // next connection retries it and succeeds without re-injecting.
+    let mock = MockProxy::start_on(
+        SocketAddr::from(([127, 0, 0, 1], proxy_port)),
+        MockConfig::default(),
+    )
+    .unwrap();
+    std::thread::sleep(FAILURE_COOLDOWN_WAIT);
+    target.send_line("go").unwrap();
+    let result2 = target.next_line(RESULT_TIMEOUT).unwrap();
+    assert!(
+        result2.starts_with("RESULT2 OK"),
+        "unexpected result2: {result2}\nlogs:\n{:#?}",
+        engine.logs_since(0)
+    );
+    target.expect_line(READY_TIMEOUT, "READY").unwrap();
+    assert_eq!(
+        module_base(target.pid(), HOOK_MODULE),
+        Some(base),
+        "recovery must not reload the hook"
+    );
+    target.send_line("go").unwrap();
+    let result3 = target.next_line(RESULT_TIMEOUT).unwrap();
+    assert!(
+        result3.starts_with("RESULT3 OK"),
+        "unexpected result3: {result3}"
+    );
+    let status = target.wait_exit(Duration::from_secs(5)).unwrap();
+    assert!(status.success());
+    assert_eq!(
+        mock.events()
+            .iter()
+            .filter(|e| matches!(e, ProxyEvent::Socks5Connect { target } if target == &dest))
+            .count(),
+        2,
+        "events: {:?}",
+        mock.events()
+    );
+    assert!(wait_for_log(&engine, "代理已恢复"));
+}
+
+#[test]
+fn direct_policy_falls_back_then_returns_to_proxy_after_recovery() {
+    let dir = TempDir::new("policy-direct");
+    let proxy_port = free_port();
+    let lan = local_lan_ipv4().expect("non-loopback LAN IPv4");
+    let lan_text = lan.to_string();
+    let dest_port = free_port();
+    let dest_port_text = dest_port.to_string();
+    let dest = format!("{lan}:{dest_port}");
+    let engine = engine_with(&dir, false);
+    let profile_id = add_socks5_at(&engine, proxy_port, "", "");
+    configure_failure_policy(&engine, ProxyFailurePolicy::Direct);
+
+    let mut target = TargetProcess::spawn(
+        Path::new(target_exe()),
+        &[
+            "multi",
+            "tcp",
+            &lan_text,
+            &dest_port_text,
+            &lan_text,
+            &dest_port_text,
+            &lan_text,
+            &dest_port_text,
+        ],
+    )
+    .unwrap();
+    target.expect_line(READY_TIMEOUT, "READY").unwrap();
+    engine.inject_process(target.pid(), &profile_id).unwrap();
+    wait_active(&engine, target.pid()).unwrap();
+    let base = module_base(target.pid(), HOOK_MODULE).expect("hook loaded");
+
+    // 1) Proxy offline -> outage triggers a direct attempt (the closed local
+    // port refuses it, but the hook must choose the direct path).
+    target.send_line("go").unwrap();
+    let result1 = target.next_line(RESULT_TIMEOUT).unwrap();
+    assert!(
+        result1.starts_with("RESULT1 FAIL"),
+        "closed direct port should fail after fallback: {result1}\nlogs:\n{:#?}",
+        engine.logs_since(0)
+    );
+    target.expect_line(READY_TIMEOUT, "READY").unwrap();
+    assert!(
+        wait_for_log(&engine, "回退直连"),
+        "expected fallback log:\n{:#?}",
+        engine.logs_since(0)
+    );
+    assert!(
+        !engine
+            .logs_since(0)
+            .iter()
+            .any(|entry| entry.message.contains("已阻断连接")),
+        "direct policy must not block:\n{:#?}",
+        engine.logs_since(0)
+    );
+
+    // 2) Still inside cooldown: goes direct immediately again (no new
+    // proxy-failure event/log).
+    target.send_line("go").unwrap();
+    let result2 = target.next_line(RESULT_TIMEOUT).unwrap();
+    assert!(
+        result2.starts_with("RESULT2 FAIL"),
+        "unexpected result2: {result2}\nlogs:\n{:#?}",
+        engine.logs_since(0)
+    );
+    target.expect_line(READY_TIMEOUT, "READY").unwrap();
+    assert_eq!(
+        engine
+            .logs_since(0)
+            .iter()
+            .filter(|entry| entry.message.contains("回退直连"))
+            .count(),
+        1,
+        "failure warning should be throttled:\n{:#?}",
+        engine.logs_since(0)
+    );
+    assert_eq!(
+        module_base(target.pid(), HOOK_MODULE),
+        Some(base),
+        "fallback must not reload the hook"
+    );
+
+    // 3) Proxy comes back; after the cooldown the next connection goes
+    // through the proxy again automatically.
+    let mock = MockProxy::start_on(
+        SocketAddr::from(([127, 0, 0, 1], proxy_port)),
+        MockConfig::default(),
+    )
+    .unwrap();
+    std::thread::sleep(FAILURE_COOLDOWN_WAIT);
+    target.send_line("go").unwrap();
+    let result3 = target.next_line(RESULT_TIMEOUT).unwrap();
+    assert!(
+        result3.starts_with("RESULT3 OK"),
+        "unexpected result3: {result3}\nlogs:\n{:#?}",
         engine.logs_since(0)
     );
     let status = target.wait_exit(Duration::from_secs(5)).unwrap();
     assert!(status.success());
     assert!(
-        mock.events().iter().any(|e| matches!(
-            e,
-            ProxyEvent::Socks5Connect { target } if target == "auto-e2e.invalid:9001"
-        )),
+        mock.events().contains(&ProxyEvent::Socks5Connect {
+            target: dest.clone()
+        }),
         "events: {:?}",
         mock.events()
+    );
+    assert!(
+        wait_for_log(&engine, "代理已恢复"),
+        "expected recovery log:\n{:#?}",
+        engine.logs_since(0)
+    );
+}
+
+#[test]
+fn direct_policy_does_not_fallback_on_auth_failure() {
+    let dir = TempDir::new("policy-auth");
+    let mock = MockProxy::start(MockConfig {
+        socks5_credentials: Some(("right".into(), "secret".into())),
+        ..Default::default()
+    })
+    .unwrap();
+    let lan = local_lan_ipv4().expect("non-loopback LAN IPv4");
+    let lan_text = lan.to_string();
+    let dest_port_text = free_port().to_string();
+    let engine = engine_with(&dir, false);
+    let profile_id = add_socks5(&engine, &mock, "wrong", "creds");
+    configure_failure_policy(&engine, ProxyFailurePolicy::Direct);
+
+    let mut target = TargetProcess::spawn(
+        Path::new(target_exe()),
+        &["one", "tcp", &lan_text, &dest_port_text],
+    )
+    .unwrap();
+    target.expect_line(READY_TIMEOUT, "READY").unwrap();
+    engine.inject_process(target.pid(), &profile_id).unwrap();
+    wait_active(&engine, target.pid()).unwrap();
+
+    target.send_line("go").unwrap();
+    let result = target.next_line(RESULT_TIMEOUT).unwrap();
+    assert!(
+        result.starts_with("RESULT FAIL"),
+        "auth failure must not fall back directly: {result}\nlogs:\n{:#?}",
+        engine.logs_since(0)
+    );
+    let status = target.wait_exit(Duration::from_secs(5)).unwrap();
+    assert!(status.success());
+    assert!(
+        !engine
+            .logs_since(0)
+            .iter()
+            .any(|entry| entry.message.contains("回退直连")),
+        "auth rejection must not trigger a direct fallback:\n{:#?}",
+        engine.logs_since(0)
+    );
+    assert!(
+        mock.events().contains(&ProxyEvent::Socks5Auth {
+            username: "wrong".into(),
+            accepted: false
+        }),
+        "events: {:?}",
+        mock.events()
+    );
+}
+
+#[test]
+fn udp_block_policy_blocks_without_direct_fallback() {
+    let dir = TempDir::new("udp-policy-block");
+    let proxy_port = free_port();
+    let lan = local_lan_ipv4().expect("non-loopback LAN IPv4");
+    let lan_text = lan.to_string();
+    let dest_port_text = free_port().to_string();
+    let engine = engine_with(&dir, false);
+    let profile_id = add_socks5_at(&engine, proxy_port, "", "");
+    configure_failure_policy(&engine, ProxyFailurePolicy::Block);
+
+    let mut target = TargetProcess::spawn(
+        Path::new(target_exe()),
+        &["one", "udp", &lan_text, &dest_port_text],
+    )
+    .unwrap();
+    target.expect_line(READY_TIMEOUT, "READY").unwrap();
+    engine.inject_process(target.pid(), &profile_id).unwrap();
+    wait_active(&engine, target.pid()).unwrap();
+
+    target.send_line("go").unwrap();
+    let result = target.next_line(RESULT_TIMEOUT).unwrap();
+    assert!(
+        result.starts_with("RESULT FAIL"),
+        "block policy must block UDP when proxy is offline: {result}\nlogs:\n{:#?}",
+        engine.logs_since(0)
+    );
+    let status = target.wait_exit(Duration::from_secs(5)).unwrap();
+    assert!(status.success());
+    assert!(
+        wait_for_log(&engine, "已阻断 UDP"),
+        "expected UDP block log:\n{:#?}",
+        engine.logs_since(0)
+    );
+    assert!(
+        !engine
+            .logs_since(0)
+            .iter()
+            .any(|entry| entry.message.contains("回退直连")),
+        "block policy must not log a UDP direct fallback:\n{:#?}",
+        engine.logs_since(0)
+    );
+}
+
+#[test]
+fn udp_direct_policy_attempts_direct_fallback() {
+    let dir = TempDir::new("udp-policy-direct");
+    let proxy_port = free_port();
+    let lan = local_lan_ipv4().expect("non-loopback LAN IPv4");
+    let lan_text = lan.to_string();
+    let dest_port_text = free_port().to_string();
+    let engine = engine_with(&dir, false);
+    let profile_id = add_socks5_at(&engine, proxy_port, "", "");
+    configure_failure_policy(&engine, ProxyFailurePolicy::Direct);
+
+    let mut target = TargetProcess::spawn(
+        Path::new(target_exe()),
+        &["one", "udp", &lan_text, &dest_port_text],
+    )
+    .unwrap();
+    target.expect_line(READY_TIMEOUT, "READY").unwrap();
+    engine.inject_process(target.pid(), &profile_id).unwrap();
+    wait_active(&engine, target.pid()).unwrap();
+
+    target.send_line("go").unwrap();
+    let result = target.next_line(RESULT_TIMEOUT).unwrap();
+    assert!(
+        result.starts_with("RESULT FAIL"),
+        "no direct server is listening, so the fallback datagram gets no reply: {result}"
+    );
+    let status = target.wait_exit(Duration::from_secs(5)).unwrap();
+    assert!(status.success());
+    assert!(
+        wait_for_log(&engine, "回退直连"),
+        "expected UDP fallback log:\n{:#?}",
+        engine.logs_since(0)
+    );
+    assert!(
+        !engine
+            .logs_since(0)
+            .iter()
+            .any(|entry| entry.message.contains("已阻断 UDP")),
+        "direct policy must not block UDP:\n{:#?}",
+        engine.logs_since(0)
     );
 }
 

@@ -5167,6 +5167,7 @@ dependencies = [
  "png 0.17.16",
  "pproxy-core",
  "pproxy-injector",
+ "raw-window-handle",
  "serde",
  "serde_json",
  "windows-sys 0.101.0",

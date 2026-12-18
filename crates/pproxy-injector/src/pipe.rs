@@ -1,38 +1,33 @@
-//! Named pipe server used by the injector to talk to an injected hook DLL.
+//! Client connections to the resident hook DLL's per-process named pipes.
 //!
-//! The hook DLL connects to `\\.\pipe\pproxy-<pid>` (via normal file APIs).
-//! All server-side I/O uses overlapped operations with finite timeouts so a
+//! The hook DLL owns the pipe servers (`\\.\pipe\pproxy-<pid>-cmd` / `-evt`)
+//! and accepts a fresh PProxy connection whenever the app starts or restarts.
+//! All client-side I/O uses overlapped operations with finite timeouts so a
 //! vanished or stuck target process can never block the UI or engine threads.
 
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pproxy_core::ipc::{
     HookMessage, InjectorMessage, MAX_FRAME_LEN, decode_frame_bytes, encode_frame,
 };
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_CONNECTED,
-    ERROR_PIPE_NOT_CONNECTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
-    WAIT_TIMEOUT,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING,
+    ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_NOT_CONNECTED, GENERIC_READ, GENERIC_WRITE,
+    GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
+    CreateFileW, FILE_FLAG_OVERLAPPED, OPEN_EXISTING, ReadFile, WriteFile,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
-use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
-};
+use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
 use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
 use crate::winutil::{to_wide, win_error};
 
-const PIPE_BUFFER_SIZE: u32 = 64 * 1024;
-
 #[derive(Debug, thiserror::Error)]
 pub enum PipeError {
-    #[error("创建命名管道失败: {0}")]
-    Create(String),
-    #[error("等待 hook 连接超时 ({0:?})")]
+    #[error("连接 hook 管道超时 ({0:?})")]
     Timeout(Duration),
     #[error("命名管道错误: {0}")]
     Win32(String),
@@ -68,119 +63,73 @@ impl Drop for EventGuard {
     }
 }
 
-/// Listening end of the per-process pipe.
-pub struct PipeServer {
-    name: String,
-    handle: Option<HANDLE>,
+/// Connect to the hook's command pipe for `pid`.
+pub fn connect_command(pid: u32, timeout: Duration) -> Result<ConnectedPipe, PipeError> {
+    connect_client(&pproxy_core::command_pipe_name(pid), timeout)
 }
 
-// The raw handle is an owned kernel object; moving it to another thread is
-// safe as long as it is only used by one thread at a time.
-unsafe impl Send for PipeServer {}
+/// Connect to the hook's event pipe for `pid`.
+pub fn connect_event(pid: u32, timeout: Duration) -> Result<ConnectedPipe, PipeError> {
+    connect_client(&pproxy_core::event_pipe_name(pid), timeout)
+}
 
-impl PipeServer {
-    /// Listening pipe for command messages written to the hook DLL.
-    pub fn for_commands(pid: u32) -> Result<Self, PipeError> {
-        Self::with_name(&pproxy_core::command_pipe_name(pid))
-    }
-
-    /// Listening pipe for event messages read from the hook DLL.
-    pub fn for_events(pid: u32) -> Result<Self, PipeError> {
-        Self::with_name(&pproxy_core::event_pipe_name(pid))
-    }
-
-    /// Create a listening pipe with an explicit name (used by tests too).
-    pub fn with_name(name: &str) -> Result<Self, PipeError> {
-        let wide = to_wide(name);
+/// Open the client end of a named pipe server, retrying until `timeout`.
+pub fn connect_client(name: &str, timeout: Duration) -> Result<ConnectedPipe, PipeError> {
+    let wide = to_wide(name);
+    let deadline = Instant::now() + timeout;
+    loop {
         let handle = unsafe {
-            CreateNamedPipeW(
+            CreateFileW(
                 wide.as_ptr(),
-                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                1, // one instance per process
-                PIPE_BUFFER_SIZE,
-                PIPE_BUFFER_SIZE,
+                GENERIC_READ | GENERIC_WRITE,
                 0,
                 std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED,
+                std::ptr::null_mut(),
             )
         };
-        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
-            return Err(PipeError::Create(win_error("CreateNamedPipeW", unsafe {
-                GetLastError()
-            })));
+        if handle != INVALID_HANDLE_VALUE && !handle.is_null() {
+            return Ok(ConnectedPipe::from_handle(handle));
         }
-        Ok(Self {
-            name: name.to_string(),
-            handle: Some(handle),
-        })
-    }
-
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-
-    /// Wait for the injected hook DLL to connect, up to `timeout`.
-    ///
-    /// On success the pipe handle is moved into the returned [`ConnectedPipe`].
-    pub fn wait_for_client(&mut self, timeout: Duration) -> Result<ConnectedPipe, PipeError> {
-        let handle = self
-            .handle
-            .take()
-            .ok_or_else(|| PipeError::Win32("管道已移交或已关闭".into()))?;
-        let event = match EventGuard::new() {
-            Ok(event) => event,
-            Err(err) => {
-                self.handle = Some(handle);
-                return Err(err);
-            }
-        };
-        let mut overlapped = OVERLAPPED {
-            hEvent: event.0,
-            ..Default::default()
-        };
-        let ok = unsafe { ConnectNamedPipe(handle, &mut overlapped) };
-        if ok == 0 {
-            let err = unsafe { GetLastError() };
-            match err {
-                ERROR_PIPE_CONNECTED => {}
-                ERROR_IO_PENDING | ERROR_NO_DATA => {
-                    let wait = unsafe { WaitForSingleObject(event.0, duration_ms(timeout)) };
-                    if wait == WAIT_TIMEOUT {
-                        unsafe { CancelIoEx(handle, &overlapped) };
-                        let mut dummy = 0u32;
-                        unsafe { GetOverlappedResult(handle, &overlapped, &mut dummy, 1) };
-                        unsafe { CloseHandle(handle) };
-                        return Err(PipeError::Timeout(timeout));
-                    }
-                    if wait != WAIT_OBJECT_0 {
-                        unsafe { CloseHandle(handle) };
-                        return Err(PipeError::Win32(win_error("WaitForSingleObject", unsafe {
-                            GetLastError()
-                        })));
-                    }
-                    let mut transferred = 0u32;
-                    if unsafe { GetOverlappedResult(handle, &overlapped, &mut transferred, 0) } == 0
-                    {
-                        let code = unsafe { GetLastError() };
-                        unsafe { CloseHandle(handle) };
-                        return Err(PipeError::Win32(win_error("ConnectNamedPipe", code)));
-                    }
-                }
-                other => {
-                    unsafe { CloseHandle(handle) };
-                    return Err(PipeError::Win32(win_error("ConnectNamedPipe", other)));
-                }
-            }
+        let err = unsafe { GetLastError() };
+        if err == ERROR_ACCESS_DENIED {
+            return Err(PipeError::Win32(win_error("CreateFileW", err)));
         }
-        Ok(ConnectedPipe::from_handle(handle))
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(PipeError::Timeout(timeout));
+        }
+        let step = remaining.min(Duration::from_millis(20));
+        match err {
+            ERROR_PIPE_BUSY => {
+                let wait_ms = remaining.min(Duration::from_millis(100)).as_millis().max(1) as u32;
+                unsafe { WaitNamedPipeW(wide.as_ptr(), wait_ms) };
+            }
+            ERROR_FILE_NOT_FOUND => std::thread::sleep(step),
+            _ => std::thread::sleep(step),
+        }
     }
 }
 
-impl Drop for PipeServer {
-    fn drop(&mut self) {
-        if let Some(handle) = self.handle.take() {
-            unsafe { CloseHandle(handle) };
-        }
+/// Try once (no waiting) to open the client end of a named pipe.
+pub fn try_connect_client(name: &str) -> Option<ConnectedPipe> {
+    let wide = to_wide(name);
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            0,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        None
+    } else {
+        Some(ConnectedPipe::from_handle(handle))
     }
 }
 
@@ -188,7 +137,7 @@ fn duration_ms(duration: Duration) -> u32 {
     duration.as_millis().min(u32::MAX as u128) as u32
 }
 
-/// Connected end of the pipe. Supports concurrent timed reads and writes.
+/// Connected end of a pipe. Supports concurrent timed reads and writes.
 pub struct ConnectedPipe {
     handle: HANDLE,
     read_buffer: Mutex<Vec<u8>>,
@@ -262,11 +211,7 @@ impl ConnectedPipe {
             } else {
                 let mut n = 0u32;
                 unsafe { GetOverlappedResult(self.handle, &overlapped, &mut n, 0) };
-                written = if n == 0 {
-                    (remaining.len() as u32).min(remaining.len() as u32)
-                } else {
-                    n
-                };
+                written = if n == 0 { remaining.len() as u32 } else { n };
             }
             if written == 0 {
                 return Err(PipeError::Win32("WriteFile 写入 0 字节".into()));
@@ -278,7 +223,7 @@ impl ConnectedPipe {
 
     /// Read the next message, waiting at most `timeout`.
     pub fn read_message_timeout(&self, timeout: Duration) -> Result<ReadOutcome, PipeError> {
-        let deadline = std::time::Instant::now() + timeout;
+        let deadline = Instant::now() + timeout;
         loop {
             // Try to extract a complete line from the buffer first.
             {
@@ -293,7 +238,7 @@ impl ConnectedPipe {
                     return Err(PipeError::Codec("帧过大".into()));
                 }
             }
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Ok(ReadOutcome::Timeout);
             }
@@ -387,7 +332,7 @@ fn is_eof_error(code: u32) -> bool {
 
 impl Drop for ConnectedPipe {
     fn drop(&mut self) {
-        if !self.handle.is_null() {
+        if !self.handle.is_null() && self.handle != INVALID_HANDLE_VALUE {
             unsafe { CloseHandle(self.handle) };
         }
     }
@@ -399,25 +344,19 @@ enum Chunk {
     Eof,
 }
 
-/// Client helper used by integration tests: open the client end of a pipe.
-#[cfg(test)]
-fn open_client(name: &str) -> std::fs::File {
-    use std::os::windows::fs::OpenOptionsExt;
-    // FILE_FLAG_OVERLAPPED is not needed for the synchronous std client.
-    std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(0)
-        .open(name)
-        .expect("open pipe client")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use pproxy_core::ipc::HookConfig;
-    use pproxy_core::{ProxyProtocol, write_frame};
-    use std::io::{BufRead, BufReader, Write};
+    use pproxy_core::{ProxyProtocol, read_frame, write_frame};
+    use std::fs::File;
+    use std::io::BufReader;
+    use std::os::windows::io::{FromRawHandle, RawHandle};
+    use windows_sys::Win32::Foundation::ERROR_PIPE_CONNECTED;
+    use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
+    use windows_sys::Win32::System::Pipes::{
+        ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
+    };
 
     fn unique_pipe_name(tag: &str) -> String {
         format!(
@@ -437,154 +376,208 @@ mod tests {
             remote_dns: true,
             proxy_udp: true,
             bypass_lan: true,
+            language: pproxy_core::Language::ZhCn,
+            proxy_failure: pproxy_core::ProxyFailurePolicy::Block,
         }
     }
 
+    /// Minimal synchronous named-pipe server used to exercise the client.
+    fn create_server(name: &str) -> File {
+        let wide = to_wide(name);
+        let handle = unsafe {
+            CreateNamedPipeW(
+                wide.as_ptr(),
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                1,
+                64 * 1024,
+                64 * 1024,
+                0,
+                std::ptr::null(),
+            )
+        };
+        assert!(
+            handle != INVALID_HANDLE_VALUE && !handle.is_null(),
+            "CreateNamedPipeW failed"
+        );
+        let ok = unsafe { ConnectNamedPipe(handle, std::ptr::null_mut()) };
+        if ok == 0 {
+            assert_eq!(
+                unsafe { GetLastError() },
+                ERROR_PIPE_CONNECTED,
+                "ConnectNamedPipe failed"
+            );
+        }
+        unsafe { File::from_raw_handle(handle as RawHandle) }
+    }
+
     #[test]
-    fn connect_timeout_when_no_client() {
+    fn connect_times_out_when_no_server() {
         let name = unique_pipe_name("timeout");
-        let mut server = PipeServer::with_name(&name).unwrap();
-        let start = std::time::Instant::now();
-        let err = server
-            .wait_for_client(Duration::from_millis(80))
-            .unwrap_err();
+        let start = Instant::now();
+        let err = connect_client(&name, Duration::from_millis(80)).unwrap_err();
         assert!(matches!(err, PipeError::Timeout(_)), "got {err:?}");
         assert!(start.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
+    fn try_connect_returns_none_without_server() {
+        let name = unique_pipe_name("try-none");
+        assert!(try_connect_client(&name).is_none());
+    }
+
+    #[test]
     fn roundtrip_init_hello_and_eof() {
         let name = unique_pipe_name("roundtrip");
-        let mut server = PipeServer::with_name(&name).unwrap();
+        let server_name = name.clone();
         let server_thread = std::thread::spawn(move || {
-            let connected = server.wait_for_client(Duration::from_secs(3)).unwrap();
-            // Expect Init from the injector side.
-            let msg = connected
-                .read_message_timeout(Duration::from_secs(3))
-                .unwrap();
+            let file = create_server(&server_name);
+            let mut reader = BufReader::new(file.try_clone().unwrap());
+            let msg: Option<InjectorMessage> = read_frame(&mut reader).unwrap();
             assert!(matches!(
                 msg,
-                ReadOutcome::Message(HookMessage::Hello { .. })
+                Some(InjectorMessage::Init { .. } | InjectorMessage::Update { .. })
             ));
-            connected
-                .write_message(&InjectorMessage::Init {
-                    config: sample_config(),
-                })
-                .unwrap();
-            connected
+            let mut writer = file;
+            write_frame(
+                &mut writer,
+                &HookMessage::Hello {
+                    pid: 7,
+                    arch: "x64".into(),
+                    version: "0.1.0".into(),
+                    enabled: true,
+                    proxy_label: "127.0.0.1:7890".into(),
+                },
+            )
+            .unwrap();
+            // Keep the connection open until the client closes its end.
+            let mut buf = [0u8; 1];
+            use std::io::Read as _;
+            let _ = reader.read(&mut buf);
         });
 
-        let client = open_client(&name);
-        let mut writer = client.try_clone().unwrap();
-        write_frame(
-            &mut writer,
-            &HookMessage::Hello {
-                pid: 7,
-                arch: "x64".into(),
-                version: "0.1.0".into(),
-            },
-        )
+        let pipe = connect_client(&name, Duration::from_secs(3)).unwrap();
+        pipe.write_message(&InjectorMessage::Init {
+            config: sample_config(),
+        })
         .unwrap();
-        let connected = server_thread.join().unwrap();
-        let mut reader = BufReader::new(client);
-        let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
-        let msg: InjectorMessage = serde_json::from_str(line.trim()).unwrap();
-        assert!(matches!(msg, InjectorMessage::Init { .. }));
-        drop(reader);
-        drop(writer);
-        // Client closed: server observes EOF.
-        let outcome = connected
-            .read_message_timeout(Duration::from_secs(3))
-            .unwrap();
-        assert!(matches!(outcome, ReadOutcome::Eof), "got {outcome:?}");
+        match pipe.read_message_timeout(Duration::from_secs(3)).unwrap() {
+            ReadOutcome::Message(HookMessage::Hello { pid, enabled, .. }) => {
+                assert_eq!(pid, 7);
+                assert!(enabled);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        drop(pipe);
+        server_thread.join().unwrap();
+    }
+
+    #[test]
+    fn try_connect_succeeds_when_server_is_listening() {
+        let name = unique_pipe_name("try-some");
+        let server_name = name.clone();
+        let server_thread = std::thread::spawn(move || {
+            let file = create_server(&server_name);
+            let mut buf = [0u8; 1];
+            use std::io::Read as _;
+            let _ = (&file).read(&mut buf);
+            drop(file);
+        });
+        // Wait for the listening instance to exist.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut connected = None;
+        while Instant::now() < deadline {
+            if let Some(pipe) = try_connect_client(&name) {
+                connected = Some(pipe);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let pipe = connected.expect("server should be connectable");
+        drop(pipe);
+        server_thread.join().unwrap();
     }
 
     #[test]
     fn read_timeout_then_message_still_works() {
         let name = unique_pipe_name("timeout-msg");
-        let mut server = PipeServer::with_name(&name).unwrap();
+        let server_name = name.clone();
         let server_thread = std::thread::spawn(move || {
-            let connected = server.wait_for_client(Duration::from_secs(3)).unwrap();
-            // No data yet -> timeout without breaking the pipe.
-            assert!(matches!(
-                connected
-                    .read_message_timeout(Duration::from_millis(60))
-                    .unwrap(),
-                ReadOutcome::Timeout
-            ));
-            connected
-        });
-        let client = open_client(&name);
-        let connected = server_thread.join().unwrap();
-        let mut writer = client.try_clone().unwrap();
-        write_frame(
-            &mut writer,
-            &HookMessage::Event {
-                level: pproxy_core::LogLevel::Info,
-                category: pproxy_core::EventCategory::Tcp,
-                message: "hello".into(),
-            },
-        )
-        .unwrap();
-        let outcome = connected
-            .read_message_timeout(Duration::from_secs(3))
+            let mut file = create_server(&server_name);
+            std::thread::sleep(Duration::from_millis(120));
+            write_frame(
+                &mut file,
+                &HookMessage::Event {
+                    level: pproxy_core::LogLevel::Info,
+                    category: pproxy_core::EventCategory::Tcp,
+                    message: "hello".into(),
+                },
+            )
             .unwrap();
-        match outcome {
+            std::thread::sleep(Duration::from_millis(50));
+        });
+        let pipe = connect_client(&name, Duration::from_secs(3)).unwrap();
+        assert!(matches!(
+            pipe.read_message_timeout(Duration::from_millis(40))
+                .unwrap(),
+            ReadOutcome::Timeout
+        ));
+        match pipe.read_message_timeout(Duration::from_secs(3)).unwrap() {
             ReadOutcome::Message(HookMessage::Event { message, .. }) => {
                 assert_eq!(message, "hello")
             }
             other => panic!("unexpected {other:?}"),
         }
+        server_thread.join().unwrap();
     }
 
     #[test]
     fn multiple_queued_messages_are_framed_correctly() {
         let name = unique_pipe_name("queued");
-        let mut server = PipeServer::with_name(&name).unwrap();
+        let server_name = name.clone();
         let server_thread = std::thread::spawn(move || {
-            let connected = server.wait_for_client(Duration::from_secs(3)).unwrap();
-            let mut messages = Vec::new();
-            for _ in 0..3 {
-                match connected
-                    .read_message_timeout(Duration::from_secs(3))
-                    .unwrap()
-                {
-                    ReadOutcome::Message(m) => messages.push(m),
-                    other => panic!("unexpected {other:?}"),
-                }
+            let mut file = create_server(&server_name);
+            let mut batch = Vec::new();
+            for i in 0..3 {
+                write_frame(
+                    &mut batch,
+                    &HookMessage::Event {
+                        level: pproxy_core::LogLevel::Info,
+                        category: pproxy_core::EventCategory::System,
+                        message: format!("m{i}"),
+                    },
+                )
+                .unwrap();
             }
-            messages
+            use std::io::Write as _;
+            file.write_all(&batch).unwrap();
+            file.flush().unwrap();
+            std::thread::sleep(Duration::from_millis(50));
         });
-        let client = open_client(&name);
-        let mut writer = client.try_clone().unwrap();
-        // Write all three frames in one go to exercise buffering.
-        let mut batch = Vec::new();
-        for i in 0..3 {
-            write_frame(
-                &mut batch,
-                &HookMessage::Event {
-                    level: pproxy_core::LogLevel::Info,
-                    category: pproxy_core::EventCategory::System,
-                    message: format!("m{i}"),
-                },
-            )
-            .unwrap();
+        let pipe = connect_client(&name, Duration::from_secs(3)).unwrap();
+        let mut messages = Vec::new();
+        for _ in 0..3 {
+            match pipe.read_message_timeout(Duration::from_secs(3)).unwrap() {
+                ReadOutcome::Message(HookMessage::Event { message, .. }) => messages.push(message),
+                other => panic!("unexpected {other:?}"),
+            }
         }
-        writer.write_all(&batch).unwrap();
-        writer.flush().unwrap();
-        let messages = server_thread.join().unwrap();
-        assert_eq!(messages.len(), 3);
+        assert_eq!(messages, ["m0", "m1", "m2"]);
+        server_thread.join().unwrap();
     }
 
     #[test]
-    fn create_same_pipe_twice_fails_while_first_is_alive() {
-        let name = unique_pipe_name("duplicate");
-        let first = PipeServer::with_name(&name).unwrap();
-        let second = PipeServer::with_name(&name);
-        assert!(second.is_err());
-        drop(first);
-        // Once released the name can be reused.
-        let _reused = PipeServer::with_name(&name).unwrap();
+    fn eof_is_reported_when_server_closes() {
+        let name = unique_pipe_name("eof");
+        let server_name = name.clone();
+        let server_thread = std::thread::spawn(move || {
+            let _file = create_server(&server_name);
+        });
+        let pipe = connect_client(&name, Duration::from_secs(3)).unwrap();
+        server_thread.join().unwrap();
+        assert!(matches!(
+            pipe.read_message_timeout(Duration::from_secs(3)).unwrap(),
+            ReadOutcome::Eof
+        ));
     }
 }

@@ -13,6 +13,10 @@
   #define SetupIcon "..\..\crates\pproxy-app\assets\pproxy.ico"
 #endif
 
+#ifndef LangFile
+  #define LangFile "ChineseSimplified.isl"
+#endif
+
 #define MyAppName "PProxy"
 #define MyAppPublisher "PProxy contributors"
 #define MyAppURL "https://github.com/kpa32/pproxy"
@@ -38,14 +42,14 @@ SolidCompression=yes
 WizardStyle=modern
 UninstallDisplayName={#MyAppName}
 UninstallDisplayIcon={app}\pproxy.exe
-SetupIconFile={#SetupIcon}
+SetupIconFile="{#SetupIcon}"
 VersionInfoVersion={#MyAppVersion}
 VersionInfoProductName={#MyAppName}
 VersionInfoCompany={#MyAppPublisher}
 VersionInfoDescription={#MyAppName} Setup
 
 [Languages]
-Name: "chinesesimp"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
+Name: "chinesesimp"; MessagesFile: "{#LangFile}"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
@@ -57,6 +61,7 @@ Source: "{#StageDir}\pproxy_hook_x64.dll"; DestDir: "{app}"; Flags: ignoreversio
 Source: "{#StageDir}\pproxy_hook_x86.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\pproxy-wow64.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\README.zh-CN.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\CHANGELOG.md"; DestDir: "{app}"; Flags: ignoreversion
 

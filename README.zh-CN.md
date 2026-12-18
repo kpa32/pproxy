@@ -1,0 +1,167 @@
+# PProxy
+
+**Windows 按进程代理出口配置工具。** 为任意指定进程注入轻量常驻 Hook DLL，把它的 TCP / UDP / DNS 流量转发到 SOCKS5 或 HTTP 代理出口；无需虚拟网卡、无需 TUN 驱动、无需修改目标程序、无需全局系统代理。
+
+[English](README.md) · [架构说明](docs/ARCHITECTURE.md) · [测试说明](docs/TESTING.md) · [Releases](https://github.com/kpa32/pproxy/releases)
+
+![进程页](docs/screenshots/processes.png)
+
+## 功能
+
+- **按进程代理**：进程列表实时刷新，支持搜索（进程名 / PID / 路径）与「仅已代理」筛选；选择出口后一键「代理」/「停止」。列表采用虚拟化渲染（仅构建可见行）和过滤缓存，几百个进程也能流畅滚动。
+- **出口配置**：可复用的 **SOCKS5**（无认证 / RFC 1929 用户名密码）与 **HTTP CONNECT**（Basic 认证）出口档案，内置连通性探测并显示延迟。
+- **TCP**：Hook `connect` / `WSAConnect` / `WSAConnectByNameA/W` / `WSAConnectByList` / `ConnectEx`，在 `connect` 返回应用前完成代理握手。
+- **DNS**：Hook `getaddrinfo` / `GetAddrInfoW`（以及 `freeaddrinfo` / `FreeAddrInfoW`），返回 `198.18.0.0/15` 假 IP，在 `connect` / `sendto` 时还原为域名交给代理解析（SOCKS5 域名请求 / HTTP CONNECT），避免本地 DNS 泄露。
+- **UDP**：Hook `sendto` / `recvfrom` / `send` / `recv` / `WSASend*` / `WSARecv*` / `select` / `WSAPoll` / `closesocket`；每个应用 UDP 套接字独立 SOCKS5 UDP ASSOCIATE 中继，并把中继就绪事件映射回 `select` / `WSAPoll`。
+- **只注入一次，Hook 常驻**：Hook DLL 每个目标进程只加载一次且不卸载。PProxy 只是控制面：
+  - 数据路径：`目标应用 → 进程内 Hook DLL → 上游 SOCKS5/HTTP 代理 → 目标服务器`。
+  - PProxy（`pproxy.exe`）只负责注入、下发配置、显示状态/日志、启停控制，不转发业务流量；它可以随时退出、崩溃或重启，不影响已注入进程的数据面。
+  - 常驻 Hook 保持最后一次配置并持续提供按 PID 命名的管道（`\\.\pipe\pproxy-<pid>-cmd` / `-evt`），新启动的 PProxy 自动重新连接；**无需反复注入**。
+  - **停止** 发送 `Disable`：Hook 暂停拦截、恢复原始 WinSock 直通，但 DLL 保持常驻；再点 **代理** 通过同一管道启用，无需重新注入。
+- **代理不可用策略**（默认 **禁止网络**）：
+  - **禁止网络（fail-closed）**：上游代理不可达或握手超时时直接阻断连接，绝不回退直连（避免 IP / DNS 泄露）；冷却期（5 秒）后下一条连接自动重试代理。
+  - **回退直连（fail-open）**：仅“代理不可达 / 握手超时”才回退本地直连；代理在线但认证失败或明确拒绝目标时不会直连。冷却期内直接直连，冷却后下一条连接重新先试代理，代理恢复后自动回到代理路径。
+  - UDP 遵循同一策略（包括 HTTP 出口无法承载 UDP 的情况）。已建立的连接无法在代理与直连之间迁移，仅对之后新建的连接生效。
+- **进程规则与自动注入**：按可执行文件名保存出口绑定，进程启动时自动注入；被暂停的进程不会被自动恢复，运行中的进程不会重复注入。
+- **运行日志**：生命周期、TCP、DNS、UDP 与错误事件，支持按级别筛选、暂停、清空。
+- **现代桌面界面**：GPUI + GPUI Kit，自绘无边框标题栏、圆角窗口（Windows 11 使用 DWM 圆角，Windows 10 回退圆角窗口区域）、16:9 默认窗口（自动适配显示区域）、柔和炭灰配色 + 翡翠绿强调色、浅色 / 深色 / 跟随系统、**简体中文 / English** 界面与日志语言切换。
+- **进程图标与托盘**：按可执行路径后台提取并缓存真实图标；托盘图标支持显示主窗口 / 隐藏到托盘 / 退出，关闭窗口直接静默隐藏到托盘（不弹气泡）。
+- **无控制台窗口**：主程序为 Windows GUI 子系统；32 位 WOW64 辅助程序用 `CREATE_NO_WINDOW` 启动。
+- **安全卸载与失败开放**：PProxy 退出时 Hook 保持最后状态；Hook 安装或连接失败时目标进程行为如同未注入；目标进程退出时 DLL 由系统自然卸载。
+
+## 工作原理
+
+```
+┌──────────────────┐   按 PID 命名的命名管道 IPC   ┌──────────────────────────────┐
+│    pproxy.exe    │ ───────────────────────────▶ │  目标进程（常驻 pproxy_hook） │
+│  GPUI 控制界面    │  Init / Update / Disable      │  MinHook 拦截 Winsock / DNS   │
+│  注入器 / 引擎    │ ◀─────────────────────────── │  Hello / State / Event        │
+└──────────────────┘                              └───────────────┬──────────────┘
+                                                                  │ SOCKS5 / HTTP CONNECT
+                                                                  │ UDP ASSOCIATE
+                                                                  ▼
+                                                         ┌──────────────────┐
+                                                         │ 上游代理          │
+                                                         │ (Clash/v2ray/…)  │
+                                                         └──────────────────┘
+```
+
+详细设计见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+
+## 安全边界与已知限制
+
+- 注入仅支持**同一用户、同权限级别**的进程；代理高完整性级别进程需以管理员身份运行 PProxy。32 位（WOW64）目标需要随包提供的 `pproxy_hook_x86.dll` 与 `pproxy-wow64.exe`。
+- 代理握手与数据转发全部在目标进程内完成；代理凭据通过本机按 PID 命名的命名管道传递；配置文件保存在 `~/.pproxy/config.json`（便携模式在程序同目录），依赖 Windows 用户目录权限保护，凭据为明文 JSON。
+- 默认策略为 **禁止网络**，避免代理不可用时静默直连造成泄露；**回退直连** 需用户显式开启并接受上述取舍。
+- HTTP 出口不支持 UDP：`禁止网络` 模式下阻断 UDP，`回退直连` 模式下直连；UDP 重叠 I/O（`lpOverlapped` 非空）与 `WSAEventSelect` 通知不拦截，直接透传；未拦截 `GetAddrInfoExW`。
+- 假 IP 仅 IPv4（`198.18.0.0/15`）；IPv6-only 的 `getaddrinfo` 查询回退本地解析；`IPV6_V6ONLY` 套接字无法使用 IPv4 代理。
+- 回环地址（`127.0.0.0/8`、`::1`）、未指定、多播、广播地址永远直连；开启「绕过本地与局域网地址」（默认开启）时私有 / 局域网 / CGNAT / 链路本地地址直连。
+- 本工具通过用户态 API Hook 工作，不加载内核驱动；部分反作弊 / EDR 可能对进程内 Hook 敏感，请自行评估合规与使用场景。
+
+## 下载与安装
+
+从 [GitHub Releases](https://github.com/kpa32/pproxy/releases) 下载：
+
+| 产物 | 说明 |
+| --- | --- |
+| `PProxy-<version>-windows-x64-portable.zip` | **绿色便携版**：解压即用。内含 `portable.txt`，配置保存在程序同目录 `config.json`，不写注册表、不写 `~/.pproxy` |
+| `PProxy-<version>-windows-x64-setup.exe` | **EXE 安装包**（Inno Setup）：按当前用户安装到 `%LOCALAPPDATA%\Programs\PProxy`，创建开始菜单与可选桌面快捷方式 |
+| `PProxy-<version>-windows-x64.msi` | **MSI 安装包**（WiX Toolset v5）：当前用户安装，支持标准静默部署与卸载 |
+
+卸载不会删除 `~/.pproxy/config.json`；需要彻底清理时手动删除该目录。
+
+### 从源码构建
+
+要求：Windows 10/11 x64、Rust stable（MSVC 工具链）、Visual Studio Build Tools（MSVC + Windows SDK）。
+
+```powershell
+# 构建全部 64 位组件
+cargo build --release --workspace
+# 构建 32 位 Hook DLL 与 WOW64 辅助程序（打包脚本会自动执行）
+cargo build --release -p pproxy-hook --target i686-pc-windows-msvc
+cargo build --release -p pproxy-wow64 --target i686-pc-windows-msvc
+
+# 便携版 zip（绿色版）
+powershell -ExecutionPolicy Bypass -File scripts/build-dist.ps1
+# MSI 安装包（需要 dotnet tool install --global wix --version 5.0.2）
+powershell -ExecutionPolicy Bypass -File scripts/build-msi.ps1
+# EXE 安装包（需要 Inno Setup 6: choco install innosetup）
+powershell -ExecutionPolicy Bypass -File scripts/build-installer.ps1
+```
+
+产物输出到 `dist/`。便携版解压后目录：
+
+```
+pproxy.exe               # 桌面程序（GUI 子系统，无控制台）
+pproxy_hook_x64.dll      # 64 位注入 Hook
+pproxy_hook_x86.dll      # 32 位注入 Hook（WOW64 目标）
+pproxy-wow64.exe         # 32 位 LoadLibrary/FreeLibrary 地址探测辅助程序
+portable.txt             # 便携模式标记
+README.md / README.zh-CN.md / LICENSE / CHANGELOG.md
+```
+
+开发模式运行：`cargo run -p pproxy-app`。
+
+**配置路径优先级**：环境变量 `PPROXY_CONFIG_PATH` → 程序目录存在 `portable.txt` 时的同目录 `config.json` → 默认 `~/.pproxy/config.json`（`%USERPROFILE%\.pproxy\config.json`）。
+
+### 使用步骤
+
+1. 打开「出口」页，点击 **新建出口**，填写 SOCKS5 或 HTTP 代理参数（例如本地 Clash：`SOCKS5 / 127.0.0.1 / 7890`），点击 **测试** 验证连通性，保存。
+2. 打开「进程」页，搜索目标进程；点击「出口」列的胶囊可为该进程绑定指定出口（不绑定则使用默认出口）。
+3. 点击该行右侧 **代理**，状态变为「已代理」即生效；点击 **停止** 暂停转发，Hook 保持常驻，再点 **代理** 即可恢复，无需重新注入。
+4. 「设置」页可切换主题、语言（简体中文 / English）、远程 DNS、UDP 代理、绕过局域网、自动注入，以及「代理不可用时」策略（默认 **禁止网络**，可选 **回退直连**）。
+
+## 项目结构
+
+```
+pproxy/
+├─ crates/
+│  ├─ pproxy-core/       # 纯逻辑：配置、SOCKS5/HTTP 编解码、假 IP 池、绕过规则、IPC、i18n 辅助
+│  ├─ pproxy-injector/   # 引擎：进程缓存、单次注入、管道客户端、会话、watcher、探针
+│  ├─ pproxy-hook/       # 注入目标进程的常驻 cdylib：MinHook 拦截、代理握手、UDP/DNS
+│  ├─ pproxy-app/        # GPUI 桌面界面（进程 / 出口 / 日志 / 设置）、托盘、图标、多语言
+│  ├─ pproxy-wow64/      # 32 位辅助程序：回传 LoadLibraryW / FreeLibrary 地址
+│  └─ pproxy-testkit/    # 测试支持：mock SOCKS5/HTTP 代理、靶机、进程/目录守卫、端到端测试
+├─ packaging/            # WiX MSI 与 Inno Setup 安装包定义
+├─ docs/                 # 架构说明、测试说明、截图
+├─ scripts/              # 便携版 / MSI / EXE 打包脚本、界面截图脚本
+└─ .github/workflows/    # CI（fmt / clippy / build / x86 / test）与 Release 打包
+```
+
+## 测试
+
+先构建 64 位与 32 位测试前置组件，再运行全部测试：
+
+```powershell
+cargo build --workspace
+cargo build -p pproxy-hook --target i686-pc-windows-msvc
+cargo build -p pproxy-wow64 --target i686-pc-windows-msvc
+cargo build -p pproxy-testkit --bin pproxy-test-target --target i686-pc-windows-msvc
+cargo test --workspace
+```
+
+- **单元测试**：`pproxy-core`（协议编解码、假 IP 池、绕过规则、配置存储、IPC）、`pproxy-injector`（进程缓存、管道客户端、引擎、探针）、`pproxy-hook`（地址转换、DNS 决策矩阵、UDP 辅助、管道服务端）、`pproxy-app`（图标/ICO、托盘、配置路径、窗口尺寸适配）。
+- **端到端测试**（`crates/pproxy-testkit/tests/e2e.rs`）：真实 `CreateRemoteThread + LoadLibraryW` 注入靶机 + 进程内真实 mock SOCKS5/HTTP 代理，覆盖带认证 TCP + 远程 DNS、HTTP CONNECT、UDP（IP/域名）、停止/恢复不重新注入、引擎重启重新连接常驻 Hook、WOW64 32 位注入与切换、关闭远程 DNS、自动注入一次且不恢复已暂停进程、出口探针，以及代理不可用策略（禁止网络阻断与恢复、回退直连与自动回代理、认证失败不直连、UDP 两种策略）。
+
+测试使用唯一临时目录、仅回环监听与 `Drop` 守卫，不残留进程、文件或系统防火墙弹窗。详见 [docs/TESTING.md](docs/TESTING.md)。
+
+## 参与贡献
+
+见 [CONTRIBUTING.md](CONTRIBUTING.md)。提交前请运行：
+
+```powershell
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo build --workspace
+cargo test --workspace
+```
+
+## 致谢
+
+- [GPUI](https://gpui.rs) / [GPUI Kit](https://github.com/longbridge/gpui-kit) — 桌面 UI 框架与组件库
+- [MinHook](https://github.com/TsudaKageyu/minhook) — Windows API Hook 库
+- 设计参考：[proxinject](https://github.com/HorusGod007/proxinject)、[OpenProxifier](https://github.com/4111y80y/OpenProxifier)
+
+## License
+
+[MIT](LICENSE)

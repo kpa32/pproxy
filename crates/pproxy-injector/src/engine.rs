@@ -8,18 +8,20 @@ use std::sync::{Arc, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use pproxy_core::i18n::t;
 use pproxy_core::ipc::{EventCategory, HookConfig, HookMessage, InjectorMessage, LogLevel};
-use pproxy_core::{Config, ConfigStore, ProxyProfile, Settings, now_unix_ms};
+use pproxy_core::{Config, ConfigStore, Language, ProxyProfile, Settings, now_unix_ms};
 
 use crate::hook_dll::hook_dll_path;
 use crate::inject::{self, InjectError};
-use crate::pipe::{ConnectedPipe, PipeServer, ReadOutcome};
+use crate::pipe::{self, ConnectedPipe, ReadOutcome};
 use crate::process::{self, Arch, ProcessInfo};
 use crate::profile_test::{self, TestError, TestOutcome};
 
 pub const LOG_CAPACITY: usize = 2000;
 const SESSION_POLL_INTERVAL: Duration = Duration::from_millis(150);
-const STOP_GRACE: Duration = Duration::from_secs(3);
+const STATE_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+const DISCOVERY_LISTEN_WAIT: Duration = Duration::from_millis(300);
 const AUTO_RETRY_BACKOFF: Duration = Duration::from_secs(8);
 
 #[derive(Debug, Clone)]
@@ -83,6 +85,9 @@ pub enum EngineError {
 pub enum SessionState {
     Connecting,
     Active,
+    /// The hook DLL is resident and connected, but proxying is paused
+    /// (`Disable`); it can be re-enabled without injecting again.
+    Disabled,
     Failed(String),
 }
 
@@ -120,10 +125,8 @@ struct LogRing {
 
 struct Session {
     info: Mutex<SessionInfo>,
-    pipe: Mutex<Option<Arc<ConnectedPipe>>>,
-    stop_requested: AtomicBool,
-    arch: Arch,
-    dll_name: String,
+    cmd: Mutex<Option<Arc<ConnectedPipe>>>,
+    handle: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Session {
@@ -138,6 +141,10 @@ impl Session {
     fn set_state(&self, state: SessionState) {
         self.info.lock().unwrap_or_else(|e| e.into_inner()).state = state;
     }
+
+    fn cmd_pipe(&self) -> Option<Arc<ConnectedPipe>> {
+        self.cmd.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
 }
 
 struct EngineInner {
@@ -149,6 +156,7 @@ struct EngineInner {
     process_cache: Mutex<process::ProcessCache>,
     processes: Mutex<Vec<ProcessInfo>>,
     watcher_stop: AtomicBool,
+    shutting_down: AtomicBool,
     auto_attempts: Mutex<HashMap<u32, (String, Instant)>>,
 }
 
@@ -183,11 +191,19 @@ impl Engine {
             process_cache: Mutex::new(process::ProcessCache::new()),
             processes: Mutex::new(Vec::new()),
             watcher_stop: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
             auto_attempts: Mutex::new(HashMap::new()),
             options,
         });
         if let Some(warning) = warning {
-            inner.push_log(LogLevel::Error, EventCategory::System, None, None, warning);
+            inner.push_log_l10n(
+                LogLevel::Error,
+                EventCategory::System,
+                None,
+                None,
+                || format!("加载配置失败，已使用默认配置: {warning}"),
+                || format!("Failed to load config, using defaults: {warning}"),
+            );
         }
         let engine = Self {
             inner,
@@ -288,18 +304,34 @@ impl Engine {
         self.inner.stop_process(pid)
     }
 
+    /// Pause proxying on every live session (hooks remain resident).
     pub fn stop_all(&self) {
         let pids: Vec<u32> = self
             .inner
             .sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .keys()
-            .copied()
+            .values()
+            .filter(|s| s.state().is_live())
+            .map(|s| s.info.lock().unwrap_or_else(|e| e.into_inner()).pid)
             .collect();
         for pid in pids {
             let _ = self.inner.stop_process(pid);
         }
+    }
+
+    /// Attach to already-injected resident hooks after PProxy (re)starts.
+    pub fn discover_existing_sessions(&self) {
+        if self
+            .inner
+            .processes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+        {
+            self.inner.refresh_processes_cache();
+        }
+        self.inner.discover_existing_hooks();
     }
 
     pub fn sessions(&self) -> Vec<SessionInfo> {
@@ -361,8 +393,11 @@ impl Engine {
         self.inner.push_log(level, category, None, None, message);
     }
 
-    /// Stop the watcher and all active sessions. Idempotent.
+    /// Stop the watcher and detach all sessions. Hook DLLs stay resident in
+    /// their target processes with their current config, so the next PProxy
+    /// instance can reconnect. Idempotent.
     pub fn shutdown(&self) {
+        self.inner.shutting_down.store(true, Ordering::SeqCst);
         self.inner.watcher_stop.store(true, Ordering::SeqCst);
         if let Some(handle) = self
             .watcher
@@ -372,7 +407,31 @@ impl Engine {
         {
             let _ = handle.join();
         }
-        self.stop_all();
+        let sessions: Vec<Arc<Session>> = {
+            let mut map = self
+                .inner
+                .sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.drain().map(|(_, session)| session).collect()
+        };
+        let mut handles = Vec::with_capacity(sessions.len());
+        for session in &sessions {
+            // Close the command pipe; the session thread exits on its next
+            // poll and closes the event pipe.
+            let _ = session.cmd.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(handle) = session
+                .handle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                handles.push(handle);
+            }
+        }
+        for handle in handles {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -384,6 +443,7 @@ impl Drop for Engine {
 
 fn watcher_loop(weak: Weak<EngineInner>, interval: Duration) {
     let sleep_step = Duration::from_millis(50);
+    let mut first_scan = true;
     loop {
         let Some(inner) = weak.upgrade() else {
             break;
@@ -392,6 +452,12 @@ fn watcher_loop(weak: Weak<EngineInner>, interval: Duration) {
             break;
         }
         inner.refresh_processes_cache();
+        if first_scan {
+            first_scan = false;
+            // Reattach to hook DLLs that remained resident after a previous
+            // PProxy instance exited or crashed.
+            inner.discover_existing_hooks();
+        }
         inner.auto_inject_scan();
         inner.prune_auto_attempts();
         drop(inner);
@@ -440,6 +506,30 @@ impl EngineInner {
         }
     }
 
+    fn language(&self) -> Language {
+        self.config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .settings
+            .language
+    }
+
+    fn push_log_l10n(
+        &self,
+        level: LogLevel,
+        category: EventCategory,
+        pid: Option<u32>,
+        process_name: Option<&str>,
+        zh: impl FnOnce() -> String,
+        en: impl FnOnce() -> String,
+    ) {
+        let message = match self.language() {
+            Language::ZhCn => zh(),
+            Language::En => en(),
+        };
+        self.push_log(level, category, pid, process_name, message);
+    }
+
     fn logs_since(&self, since_id: u64) -> Vec<LogEntry> {
         let ring = self.logs.lock().unwrap_or_else(|e| e.into_inner());
         ring.entries
@@ -471,12 +561,13 @@ impl EngineInner {
         let snapshot = cfg.clone();
         drop(cfg);
         self.persist(&snapshot)?;
-        self.push_log(
+        self.push_log_l10n(
             LogLevel::Info,
             EventCategory::System,
             None,
             None,
-            format!("已添加出口「{name}」"),
+            || format!("已添加出口「{name}」"),
+            || format!("Added egress \"{name}\""),
         );
         Ok(id)
     }
@@ -498,12 +589,13 @@ impl EngineInner {
         drop(cfg);
         self.persist(&snapshot)?;
         self.push_updates_for_profile(&id);
-        self.push_log(
+        self.push_log_l10n(
             LogLevel::Info,
             EventCategory::System,
             None,
             None,
-            format!("已更新出口「{name}」"),
+            || format!("已更新出口「{name}」"),
+            || format!("Updated egress \"{name}\""),
         );
         Ok(())
     }
@@ -533,12 +625,13 @@ impl EngineInner {
         let snapshot = cfg.clone();
         drop(cfg);
         self.persist(&snapshot)?;
-        self.push_log(
+        self.push_log_l10n(
             LogLevel::Info,
             EventCategory::System,
             None,
             None,
-            format!("已删除出口「{name}」"),
+            || format!("已删除出口「{name}」"),
+            || format!("Deleted egress \"{name}\""),
         );
         Ok(())
     }
@@ -581,7 +674,9 @@ impl EngineInner {
         let mut cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
         let hook_changed = cfg.settings.remote_dns != settings.remote_dns
             || cfg.settings.proxy_udp != settings.proxy_udp
-            || cfg.settings.bypass_lan != settings.bypass_lan;
+            || cfg.settings.bypass_lan != settings.bypass_lan
+            || cfg.settings.proxy_failure != settings.proxy_failure
+            || cfg.settings.language != settings.language;
         cfg.settings = settings;
         let snapshot = cfg.clone();
         drop(cfg);
@@ -592,28 +687,25 @@ impl EngineInner {
         Ok(())
     }
 
-    /// Rebuild the hook config for every active session with the current
-    /// settings/profile and send an `Update` message.
+    /// Rebuild the hook config for every live session with the current
+    /// settings/profile and send an `Update` message. Disabled sessions are
+    /// deliberately skipped so changing settings never re-enables a paused
+    /// target.
     fn push_updates_to_all(&self) {
         let cfg = self
             .config
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let targets: Vec<(Arc<Session>, Option<Arc<ConnectedPipe>>)> = self
+        let targets: Vec<(Arc<Session>, Arc<ConnectedPipe>)> = self
             .sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .values()
-            .map(|s| {
-                (
-                    s.clone(),
-                    s.pipe.lock().unwrap_or_else(|e| e.into_inner()).clone(),
-                )
-            })
+            .filter(|s| s.state().is_live())
+            .filter_map(|s| s.cmd_pipe().map(|pipe| (s.clone(), pipe)))
             .collect();
         for (session, pipe) in targets {
-            let Some(pipe) = pipe else { continue };
             let info = session
                 .info
                 .lock()
@@ -627,22 +719,24 @@ impl EngineInner {
                     if let Err(err) =
                         pipe.write_message(&InjectorMessage::Update { config: hook_cfg })
                     {
-                        self.push_log(
+                        self.push_log_l10n(
                             LogLevel::Warn,
                             EventCategory::System,
                             Some(info.pid),
                             Some(&info.process_name),
-                            format!("推送配置更新失败: {err}"),
+                            || format!("推送配置更新失败: {err}"),
+                            || format!("Failed to push config update: {err}"),
                         );
                     }
                 }
                 Err(err) => {
-                    self.push_log(
+                    self.push_log_l10n(
                         LogLevel::Warn,
                         EventCategory::System,
                         Some(info.pid),
                         Some(&info.process_name),
-                        format!("重建 hook 配置失败: {err}"),
+                        || format!("重建 hook 配置失败: {err}"),
+                        || format!("Failed to rebuild hook config: {err}"),
                     );
                 }
             }
@@ -658,43 +752,125 @@ impl EngineInner {
         let Some(profile) = cfg.profile(profile_id) else {
             return;
         };
-        let targets: Vec<(Arc<Session>, Option<Arc<ConnectedPipe>>)> = self
-            .sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .filter(|s| s.info.lock().unwrap_or_else(|e| e.into_inner()).profile_id == profile_id)
-            .map(|s| {
-                (
-                    s.clone(),
-                    s.pipe.lock().unwrap_or_else(|e| e.into_inner()).clone(),
-                )
-            })
-            .collect();
-        let mut hook_cfg = match build_hook_config(profile, &cfg.settings) {
+        let hook_cfg = match build_hook_config(profile, &cfg.settings) {
             Ok(cfg) => cfg,
             Err(err) => {
-                self.push_log(
+                self.push_log_l10n(
                     LogLevel::Warn,
                     EventCategory::System,
                     None,
                     None,
-                    format!("重建 hook 配置失败: {err}"),
+                    || format!("重建 hook 配置失败: {err}"),
+                    || format!("Failed to rebuild hook config: {err}"),
                 );
                 return;
             }
         };
+        let targets: Vec<(Arc<Session>, Arc<ConnectedPipe>)> = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|s| {
+                let info = s.info.lock().unwrap_or_else(|e| e.into_inner());
+                info.profile_id == profile_id && info.state.is_live()
+            })
+            .filter_map(|s| s.cmd_pipe().map(|pipe| (s.clone(), pipe)))
+            .collect();
         for (session, pipe) in targets {
             session
                 .info
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .profile_name = profile.name.clone();
-            let Some(pipe) = pipe else { continue };
-            let _ = pipe.write_message(&InjectorMessage::Update {
+            if let Err(err) = pipe.write_message(&InjectorMessage::Update {
                 config: hook_cfg.clone(),
-            });
-            hook_cfg.proxy_label = profile.host_port();
+            }) {
+                let info = session
+                    .info
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                self.push_log_l10n(
+                    LogLevel::Warn,
+                    EventCategory::System,
+                    Some(info.pid),
+                    Some(&info.process_name),
+                    || format!("推送出口更新失败: {err}"),
+                    || format!("Failed to push egress update: {err}"),
+                );
+            }
+        }
+    }
+
+    /// Attach to hook DLLs that remained resident after a previous PProxy
+    /// instance exited or crashed. Probes the hook pipes of running processes
+    /// with a resolvable profile.
+    fn discover_existing_hooks(self: &Arc<Self>) {
+        let cfg = self
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let processes = self
+            .processes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let current_pid = process::current_pid();
+        for proc_info in processes {
+            if proc_info.pid == current_pid {
+                continue;
+            }
+            if self
+                .sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&proc_info.pid)
+            {
+                continue;
+            }
+            let Some(profile) = cfg
+                .rule_for_profile(&proc_info.name)
+                .cloned()
+                .or_else(|| cfg.default_profile().cloned())
+            else {
+                continue;
+            };
+            let Some(cmd) =
+                pipe::try_connect_client(&pproxy_core::command_pipe_name(proc_info.pid))
+            else {
+                continue;
+            };
+            let Ok(evt) = pipe::connect_event(proc_info.pid, DISCOVERY_LISTEN_WAIT) else {
+                continue;
+            };
+            let hook_cfg = build_hook_config(&profile, &cfg.settings).ok();
+            if self
+                .attach_session(&proc_info, &profile, Arc::new(cmd), evt, hook_cfg, true)
+                .is_ok()
+            {
+                self.push_log_l10n(
+                    LogLevel::Info,
+                    EventCategory::Lifecycle,
+                    Some(proc_info.pid),
+                    Some(&proc_info.name),
+                    || {
+                        format!(
+                            "重新连接常驻 hook → 「{}」 {}",
+                            profile.name,
+                            profile.host_port()
+                        )
+                    },
+                    || {
+                        format!(
+                            "Reattached to resident hook → \"{}\" {}",
+                            profile.name,
+                            profile.host_port()
+                        )
+                    },
+                );
+            }
         }
     }
 
@@ -717,23 +893,82 @@ impl EngineInner {
 
         let info = resolve_process_info(pid).ok_or(EngineError::ProcessNotFound(pid))?;
 
-        if let Some(existing) = self
+        // Re-enable (or retry) an existing session over its resident command
+        // pipe without injecting again.
+        let existing = self
             .sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&pid)
-            .cloned()
-        {
-            if existing.state().is_live() {
-                return Err(EngineError::AlreadyInjected(pid));
+            .cloned();
+        if let Some(session) = existing {
+            match session.state() {
+                SessionState::Active | SessionState::Connecting => {
+                    return Err(EngineError::AlreadyInjected(pid));
+                }
+                SessionState::Disabled | SessionState::Failed(_) => {
+                    if let Some(pipe) = session.cmd_pipe() {
+                        match pipe.write_message(&InjectorMessage::Init {
+                            config: hook_cfg.clone(),
+                        }) {
+                            Ok(()) => {
+                                {
+                                    let mut info_guard =
+                                        session.info.lock().unwrap_or_else(|e| e.into_inner());
+                                    info_guard.profile_id = profile.id.clone();
+                                    info_guard.profile_name = profile.name.clone();
+                                    info_guard.state = SessionState::Connecting;
+                                }
+                                let lang = self.language();
+                                let prefix = if auto {
+                                    t(lang, "自动启用", "Auto-enabled")
+                                } else {
+                                    t(lang, "已启用", "Enabled")
+                                };
+                                self.push_log(
+                                    LogLevel::Info,
+                                    EventCategory::Lifecycle,
+                                    Some(pid),
+                                    Some(&info.name),
+                                    match lang {
+                                        Language::ZhCn => format!(
+                                            "{prefix}代理 → 「{}」 {}",
+                                            profile.name,
+                                            profile.host_port()
+                                        ),
+                                        Language::En => format!(
+                                            "{prefix} proxy → \"{}\" {}",
+                                            profile.name,
+                                            profile.host_port()
+                                        ),
+                                    },
+                                );
+                                self.persist_rule_for(&info.name, profile_id);
+                                return Ok(());
+                            }
+                            Err(err) => {
+                                self.push_log_l10n(
+                                    LogLevel::Warn,
+                                    EventCategory::Lifecycle,
+                                    Some(pid),
+                                    Some(&info.name),
+                                    || format!("复用已有 hook 连接失败，将重新连接: {err}"),
+                                    || {
+                                        format!(
+                                            "Failed to reuse existing hook connection, reconnecting: {err}"
+                                        )
+                                    },
+                                );
+                                self.remove_session(pid, &session);
+                            }
+                        }
+                    } else {
+                        self.remove_session(pid, &session);
+                    }
+                }
             }
-            self.remove_session(pid, &existing);
         }
 
-        let cmd_server =
-            PipeServer::for_commands(pid).map_err(|err| EngineError::Pipe(err.to_string()))?;
-        let evt_server =
-            PipeServer::for_events(pid).map_err(|err| EngineError::Pipe(err.to_string()))?;
         let override_path = match info.arch {
             Arch::X64 => self.options.hook_dll_x64.as_ref(),
             Arch::X86 => self.options.hook_dll_x86.as_ref(),
@@ -748,6 +983,8 @@ impl EngineInner {
             None => hook_dll_path(info.arch)?,
         };
 
+        // Idempotent: if the hook DLL is already resident in the target, this
+        // returns immediately without calling LoadLibraryW again.
         let injection = match inject::inject_dll_with_helper(
             pid,
             &dll_path,
@@ -760,97 +997,188 @@ impl EngineInner {
                 } else {
                     LogLevel::Error
                 };
-                self.push_log(
+                self.push_log_l10n(
                     level,
                     EventCategory::Lifecycle,
                     Some(pid),
                     Some(&info.name),
-                    format!("注入失败: {err}"),
+                    || format!("注入失败: {err}"),
+                    || format!("Injection failed: {err}"),
                 );
                 return Err(err.into());
             }
         };
 
+        // The resident hook serves the pipes; connect to it.
+        let timeout = self.options.handshake_timeout;
+        let cmd = match pipe::connect_command(pid, timeout) {
+            Ok(pipe) => Arc::new(pipe),
+            Err(err) => {
+                let level = if auto {
+                    LogLevel::Warn
+                } else {
+                    LogLevel::Error
+                };
+                self.push_log_l10n(
+                    level,
+                    EventCategory::Lifecycle,
+                    Some(pid),
+                    Some(&info.name),
+                    || format!("无法连接 hook 命令管道: {err}"),
+                    || format!("Failed to connect to hook command pipe: {err}"),
+                );
+                return Err(EngineError::Pipe(err.to_string()));
+            }
+        };
+        let evt = match pipe::connect_event(pid, timeout) {
+            Ok(pipe) => pipe,
+            Err(err) => {
+                let level = if auto {
+                    LogLevel::Warn
+                } else {
+                    LogLevel::Error
+                };
+                self.push_log_l10n(
+                    level,
+                    EventCategory::Lifecycle,
+                    Some(pid),
+                    Some(&info.name),
+                    || format!("无法连接 hook 事件管道: {err}"),
+                    || format!("Failed to connect to hook event pipe: {err}"),
+                );
+                return Err(EngineError::Pipe(err.to_string()));
+            }
+        };
+        if let Err(err) = cmd.write_message(&InjectorMessage::Init {
+            config: hook_cfg.clone(),
+        }) {
+            self.push_log_l10n(
+                LogLevel::Error,
+                EventCategory::Lifecycle,
+                Some(pid),
+                Some(&info.name),
+                || format!("发送初始化配置失败: {err}"),
+                || format!("Failed to send initial configuration: {err}"),
+            );
+            return Err(EngineError::Pipe(err.to_string()));
+        }
+        self.attach_session(&info, &profile, cmd, evt, Some(hook_cfg), false)?;
+
+        let lang = self.language();
+        let prefix = if injection.already_loaded {
+            if auto {
+                t(lang, "自动接入", "Auto-attached")
+            } else {
+                t(lang, "已接入", "Attached")
+            }
+        } else if auto {
+            t(lang, "自动注入", "Auto-injected")
+        } else {
+            t(lang, "已注入", "Injected")
+        };
+        self.push_log(
+            LogLevel::Info,
+            EventCategory::Lifecycle,
+            Some(pid),
+            Some(&info.name),
+            match lang {
+                Language::ZhCn => format!(
+                    "{prefix} hook ({}) → 「{}」 {}",
+                    info.arch.label(),
+                    profile.name,
+                    profile.host_port()
+                ),
+                Language::En => format!(
+                    "{prefix} hook ({}) → \"{}\" {}",
+                    info.arch.label(),
+                    profile.name,
+                    profile.host_port()
+                ),
+            },
+        );
+
+        self.persist_rule_for(&info.name, profile_id);
+        Ok(())
+    }
+
+    fn attach_session(
+        self: &Arc<Self>,
+        info: &ProcessInfo,
+        profile: &ProxyProfile,
+        cmd: Arc<ConnectedPipe>,
+        evt: ConnectedPipe,
+        desired_cfg: Option<HookConfig>,
+        attach_existing: bool,
+    ) -> Result<Arc<Session>, EngineError> {
         let session = Arc::new(Session {
             info: Mutex::new(SessionInfo {
-                pid,
+                pid: info.pid,
                 process_name: info.name.clone(),
                 profile_id: profile.id.clone(),
                 profile_name: profile.name.clone(),
                 state: SessionState::Connecting,
                 started_at_ms: now_unix_ms(),
             }),
-            pipe: Mutex::new(None),
-            stop_requested: AtomicBool::new(false),
-            arch: info.arch,
-            dll_name: injection.dll_name.clone(),
+            cmd: Mutex::new(Some(cmd.clone())),
+            handle: Mutex::new(None),
         });
         self.sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(pid, session.clone());
-
-        let prefix = if auto { "自动注入" } else { "已注入" };
-        self.push_log(
-            LogLevel::Info,
-            EventCategory::Lifecycle,
-            Some(pid),
-            Some(&info.name),
-            format!(
-                "{prefix} hook ({}) → 「{}」 {}",
-                info.arch.label(),
-                profile.name,
-                profile.host_port()
-            ),
-        );
+            .insert(info.pid, session.clone());
 
         let inner = Arc::clone(self);
         let thread_session = session.clone();
         let process_name = info.name.clone();
+        let pid = info.pid;
         let spawn_result = thread::Builder::new()
             .name(format!("pproxy-session-{pid}"))
             .spawn(move || {
                 inner.run_session(
                     pid,
                     thread_session,
-                    cmd_server,
-                    evt_server,
-                    hook_cfg,
+                    cmd,
+                    evt,
+                    desired_cfg,
+                    attach_existing,
                     process_name,
                 );
             });
-        if let Err(err) = spawn_result {
-            self.remove_session(pid, &session);
-            let _ = inject::eject_dll_with_helper(
-                pid,
-                info.arch,
-                &injection.dll_name,
-                self.options.wow64_helper.as_deref(),
-            );
-            return Err(EngineError::Pipe(format!("无法创建会话线程: {err}")));
-        }
-
-        // Persist the binding so the same executable auto-injects next time.
-        {
-            let mut cfg_guard = self.config.lock().unwrap_or_else(|e| e.into_inner());
-            let auto_flag = cfg_guard
-                .rule_for(&info.name)
-                .map(|r| r.auto_inject)
-                .unwrap_or(cfg_guard.settings.auto_inject);
-            let _ = cfg_guard.upsert_rule(&info.name, profile_id, auto_flag);
-            let snapshot = cfg_guard.clone();
-            drop(cfg_guard);
-            if let Err(err) = self.store.save(&snapshot) {
-                self.push_log(
-                    LogLevel::Warn,
-                    EventCategory::System,
-                    None,
-                    None,
-                    format!("保存规则失败: {err}"),
-                );
+        match spawn_result {
+            Ok(handle) => {
+                *session.handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+                Ok(session)
+            }
+            Err(err) => {
+                self.remove_session(pid, &session);
+                let lang = self.language();
+                Err(EngineError::Pipe(match lang {
+                    Language::ZhCn => format!("无法创建会话线程: {err}"),
+                    Language::En => format!("Failed to spawn session thread: {err}"),
+                }))
             }
         }
-        Ok(())
+    }
+
+    fn persist_rule_for(&self, process_name: &str, profile_id: &str) {
+        let mut cfg_guard = self.config.lock().unwrap_or_else(|e| e.into_inner());
+        let auto_flag = cfg_guard
+            .rule_for(process_name)
+            .map(|r| r.auto_inject)
+            .unwrap_or(cfg_guard.settings.auto_inject);
+        let _ = cfg_guard.upsert_rule(process_name, profile_id, auto_flag);
+        let snapshot = cfg_guard.clone();
+        drop(cfg_guard);
+        if let Err(err) = self.store.save(&snapshot) {
+            self.push_log_l10n(
+                LogLevel::Warn,
+                EventCategory::System,
+                None,
+                None,
+                || format!("保存规则失败: {err}"),
+                || format!("Failed to save rules: {err}"),
+            );
+        }
     }
 
     fn remove_session(&self, pid: u32, session: &Arc<Session>) {
@@ -862,95 +1190,62 @@ impl EngineInner {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_session(
         self: Arc<Self>,
         pid: u32,
         session: Arc<Session>,
-        mut cmd_server: PipeServer,
-        mut evt_server: PipeServer,
-        hook_cfg: HookConfig,
+        cmd: Arc<ConnectedPipe>,
+        evt: ConnectedPipe,
+        desired_cfg: Option<HookConfig>,
+        attach_existing: bool,
         process_name: String,
     ) {
-        let timeout = self.options.handshake_timeout;
-        let fail_connect = |err: String| {
-            self.remove_session(pid, &session);
-            if session.stop_requested.load(Ordering::SeqCst) {
-                self.push_log(
-                    LogLevel::Info,
-                    EventCategory::Lifecycle,
-                    Some(pid),
-                    Some(&process_name),
-                    "已取消注入（hook 未连接）",
-                );
-            } else {
-                session.set_state(SessionState::Failed(err.clone()));
-                self.push_log(
-                    LogLevel::Error,
-                    EventCategory::Lifecycle,
-                    Some(pid),
-                    Some(&process_name),
-                    format!("hook 未能在目标进程中启动: {err}"),
-                );
-                if process::is_process_alive(pid) {
-                    let _ = inject::eject_dll_with_helper(
-                        pid,
-                        session.arch,
-                        &session.dll_name,
-                        self.options.wow64_helper.as_deref(),
-                    );
-                }
-            }
-        };
-        // The hook opens the command pipe first, then the event pipe.
-        let cmd_pipe = match cmd_server.wait_for_client(timeout) {
-            Ok(pipe) => Arc::new(pipe),
-            Err(err) => {
-                fail_connect(err.to_string());
-                return;
-            }
-        };
-        let evt_pipe = match evt_server.wait_for_client(timeout) {
-            Ok(pipe) => Arc::new(pipe),
-            Err(err) => {
-                fail_connect(err.to_string());
-                return;
-            }
-        };
-        *session.pipe.lock().unwrap_or_else(|e| e.into_inner()) = Some(cmd_pipe.clone());
-        if let Err(err) = cmd_pipe.write_message(&InjectorMessage::Init { config: hook_cfg }) {
-            self.push_log(
-                LogLevel::Error,
-                EventCategory::Lifecycle,
-                Some(pid),
-                Some(&process_name),
-                format!("发送初始化配置失败: {err}"),
-            );
-            self.remove_session(pid, &session);
-            if process::is_process_alive(pid) {
-                let _ = inject::eject_dll_with_helper(
-                    pid,
-                    session.arch,
-                    &session.dll_name,
-                    self.options.wow64_helper.as_deref(),
-                );
-            }
-            return;
-        }
-
-        let mut stop_deadline: Option<Instant> = None;
+        let mut hello_logged = false;
         loop {
-            match evt_pipe.read_message_timeout(SESSION_POLL_INTERVAL) {
-                Ok(ReadOutcome::Message(HookMessage::Hello { arch, version, .. })) => {
-                    if session.state() == SessionState::Connecting {
+            match evt.read_message_timeout(SESSION_POLL_INTERVAL) {
+                Ok(ReadOutcome::Message(HookMessage::Hello {
+                    arch,
+                    version,
+                    enabled,
+                    ..
+                })) => {
+                    if attach_existing
+                        && enabled
+                        && let Some(cfg) = &desired_cfg
+                    {
+                        // Keep a reattached hook in sync with the current
+                        // profile/settings without re-injecting.
+                        let _ = cmd.write_message(&InjectorMessage::Update {
+                            config: cfg.clone(),
+                        });
+                    }
+                    if !hello_logged {
+                        hello_logged = true;
+                        self.push_log(
+                            LogLevel::Info,
+                            EventCategory::Lifecycle,
+                            Some(pid),
+                            Some(&process_name),
+                            format!("hook 已就绪 ({arch}, v{version})"),
+                        );
+                    }
+                    if attach_existing {
+                        session.set_state(if enabled {
+                            SessionState::Active
+                        } else {
+                            SessionState::Disabled
+                        });
+                    } else if enabled {
                         session.set_state(SessionState::Active);
                     }
-                    self.push_log(
-                        LogLevel::Info,
-                        EventCategory::Lifecycle,
-                        Some(pid),
-                        Some(&process_name),
-                        format!("hook 已就绪 ({arch}, v{version})"),
-                    );
+                }
+                Ok(ReadOutcome::Message(HookMessage::State { enabled, .. })) => {
+                    session.set_state(if enabled {
+                        SessionState::Active
+                    } else {
+                        SessionState::Disabled
+                    });
                 }
                 Ok(ReadOutcome::Message(HookMessage::Event {
                     level,
@@ -960,82 +1255,70 @@ impl EngineInner {
                     self.push_log(level, category, Some(pid), Some(&process_name), message);
                 }
                 Ok(ReadOutcome::Timeout) => {
-                    if session.stop_requested.load(Ordering::SeqCst) {
-                        let deadline = *stop_deadline
-                            .get_or_insert_with(|| Instant::now() + Duration::from_secs(2));
-                        if Instant::now() >= deadline {
-                            break;
-                        }
-                    } else if !process::is_process_alive(pid) {
+                    if self.shutting_down.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if !process::is_process_alive(pid) {
                         self.push_log(
                             LogLevel::Info,
                             EventCategory::Lifecycle,
                             Some(pid),
                             Some(&process_name),
-                            "进程已退出，代理会话结束",
+                            t(
+                                self.language(),
+                                "进程已退出，代理会话结束",
+                                "Process exited; proxy session ended",
+                            ),
                         );
                         break;
                     }
                 }
                 Ok(ReadOutcome::Eof) => {
-                    if !session.stop_requested.load(Ordering::SeqCst) {
+                    if !self.shutting_down.load(Ordering::SeqCst) {
                         let alive = process::is_process_alive(pid);
+                        let lang = self.language();
                         self.push_log(
-                            LogLevel::Warn,
+                            if alive {
+                                LogLevel::Warn
+                            } else {
+                                LogLevel::Info
+                            },
                             EventCategory::Lifecycle,
                             Some(pid),
                             Some(&process_name),
                             if alive {
-                                "hook 连接意外关闭"
+                                t(
+                                    lang,
+                                    "hook 连接意外关闭",
+                                    "Hook connection closed unexpectedly",
+                                )
                             } else {
-                                "进程已退出，代理会话结束"
+                                t(
+                                    lang,
+                                    "进程已退出，代理会话结束",
+                                    "Process exited; proxy session ended",
+                                )
                             },
                         );
                     }
                     break;
                 }
                 Err(err) => {
-                    self.push_log(
-                        LogLevel::Warn,
-                        EventCategory::Lifecycle,
-                        Some(pid),
-                        Some(&process_name),
-                        format!("IPC 读取错误: {err}"),
-                    );
+                    if !self.shutting_down.load(Ordering::SeqCst) {
+                        self.push_log_l10n(
+                            LogLevel::Warn,
+                            EventCategory::Lifecycle,
+                            Some(pid),
+                            Some(&process_name),
+                            || format!("IPC 读取错误: {err}"),
+                            || format!("IPC read error: {err}"),
+                        );
+                    }
                     break;
                 }
             }
         }
-
         self.remove_session(pid, &session);
-        let stopped_by_user = session.stop_requested.load(Ordering::SeqCst);
-        let alive = process::is_process_alive(pid);
-        if alive && process::module_base(pid, &session.dll_name).is_some() {
-            // Give the hook's self-unload a moment, then force ejection.
-            let deadline = Instant::now() + Duration::from_millis(800);
-            while Instant::now() < deadline
-                && process::module_base(pid, &session.dll_name).is_some()
-            {
-                thread::sleep(Duration::from_millis(20));
-            }
-            if process::module_base(pid, &session.dll_name).is_some() {
-                let _ = inject::eject_dll_with_helper(
-                    pid,
-                    session.arch,
-                    &session.dll_name,
-                    self.options.wow64_helper.as_deref(),
-                );
-            }
-        }
-        if stopped_by_user {
-            self.push_log(
-                LogLevel::Info,
-                EventCategory::Lifecycle,
-                Some(pid),
-                Some(&process_name),
-                "已停止代理并卸载 hook",
-            );
-        }
     }
 
     fn stop_process(&self, pid: u32) -> Result<(), EngineError> {
@@ -1046,55 +1329,42 @@ impl EngineInner {
             .get(&pid)
             .cloned()
             .ok_or(EngineError::NotInjected(pid))?;
-        session.stop_requested.store(true, Ordering::SeqCst);
-        let pipe = session
-            .pipe
+        if matches!(session.state(), SessionState::Disabled) {
+            return Ok(());
+        }
+        let pipe = session.cmd_pipe().ok_or_else(|| {
+            let lang = self.language();
+            EngineError::Pipe(t(lang, "命令管道已关闭", "Command pipe is closed").to_string())
+        })?;
+        pipe.write_message(&InjectorMessage::Disable)
+            .map_err(|err| EngineError::Pipe(err.to_string()))?;
+        let deadline = Instant::now() + STATE_WAIT_TIMEOUT;
+        while Instant::now() < deadline {
+            if matches!(session.state(), SessionState::Disabled) {
+                return Ok(());
+            }
+            if !process::is_process_alive(pid) {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let info = session
+            .info
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        if let Some(pipe) = pipe {
-            let _ = pipe.write_message(&InjectorMessage::Shutdown);
-        }
-        let deadline = Instant::now() + STOP_GRACE;
-        while self
-            .sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains_key(&pid)
-        {
-            if Instant::now() >= deadline {
-                break;
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-        if self
-            .sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains_key(&pid)
-        {
-            let info = session
-                .info
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            if process::is_process_alive(pid) {
-                let _ = inject::eject_dll_with_helper(
-                    pid,
-                    session.arch,
-                    &session.dll_name,
-                    self.options.wow64_helper.as_deref(),
-                );
-            }
-            self.remove_session(pid, &session);
-            self.push_log(
-                LogLevel::Warn,
-                EventCategory::Lifecycle,
-                Some(pid),
-                Some(&info.process_name),
-                "停止超时，已强制卸载 hook DLL",
-            );
-        }
+        session.set_state(SessionState::Disabled);
+        self.push_log(
+            LogLevel::Warn,
+            EventCategory::Lifecycle,
+            Some(pid),
+            Some(&info.process_name),
+            t(
+                self.language(),
+                "暂停代理未收到 hook 确认，已按已暂停处理",
+                "No confirmation from hook for pause; treated as paused",
+            ),
+        );
         Ok(())
     }
 
@@ -1113,7 +1383,9 @@ impl EngineInner {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let current_pid = process::current_pid();
-        let live_sessions: HashSet<u32> = self
+        // Any session (including Disabled) means the hook is already loaded;
+        // never inject again and never auto-resume a manually paused target.
+        let hooked_sessions: HashSet<u32> = self
             .sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1129,7 +1401,7 @@ impl EngineInner {
                 .iter()
                 .filter(|p| p.pid != current_pid && p.name.eq_ignore_ascii_case(&rule.process_name))
             {
-                if live_sessions.contains(&proc_info.pid) {
+                if hooked_sessions.contains(&proc_info.pid) {
                     continue;
                 }
                 if self.in_backoff(proc_info.pid, &rule.profile_id) {
@@ -1193,6 +1465,8 @@ pub fn build_hook_config(
         remote_dns: settings.remote_dns,
         proxy_udp: settings.proxy_udp,
         bypass_lan: settings.bypass_lan,
+        language: settings.language,
+        proxy_failure: settings.proxy_failure,
     })
 }
 

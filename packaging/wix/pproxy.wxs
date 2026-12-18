@@ -22,6 +22,7 @@
             <File Id="HookDllX86" Source="$(var.StageDir)\pproxy_hook_x86.dll" />
             <File Id="Wow64Helper" Source="$(var.StageDir)\pproxy-wow64.exe" />
             <File Id="Readme" Source="$(var.StageDir)\README.md" />
+            <File Id="ReadmeZh" Source="$(var.StageDir)\README.zh-CN.md" />
             <File Id="License" Source="$(var.StageDir)\LICENSE" />
             <File Id="Changelog" Source="$(var.StageDir)\CHANGELOG.md" />
           </Component>

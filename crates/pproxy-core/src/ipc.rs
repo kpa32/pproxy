@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::config::ProxyProtocol;
+use crate::config::{Language, ProxyFailurePolicy, ProxyProtocol};
 
 /// Maximum accepted frame size (1 MiB) to bound memory use on malformed input.
 pub const MAX_FRAME_LEN: usize = 1024 * 1024;
@@ -21,19 +21,19 @@ pub enum IpcError {
     Decode(#[from] serde_json::Error),
 }
 
-/// Named pipe the injector uses to send commands (`Init`/`Update`/`Shutdown`)
-/// to the hook DLL.
+/// Named pipe the resident hook DLL serves for commands (`Init`/`Update`/
+/// `Disable`) from PProxy. The hook owns the pipe server and accepts a new
+/// PProxy connection whenever the app restarts.
 ///
 /// Commands and events use two separate pipes: synchronous Windows pipe
-/// handles serialize concurrent I/O on the same file object, so a blocking
-/// read on the command pipe would otherwise stall event writes from the
-/// target process's threads (and vice versa).
+/// handles serialize concurrent I/O on the same file object, so sharing one
+/// handle would stall event writes while the hook waits for the next command.
 pub fn command_pipe_name(pid: u32) -> String {
     format!(r"\\.\pipe\pproxy-{pid}-cmd")
 }
 
-/// Named pipe the hook DLL uses to send `Hello` and log events to the
-/// injector.
+/// Named pipe the resident hook DLL serves for `Hello`, `State` and log
+/// events to PProxy.
 pub fn event_pipe_name(pid: u32) -> String {
     format!(r"\\.\pipe\pproxy-{pid}-evt")
 }
@@ -56,18 +56,24 @@ pub struct HookConfig {
     pub remote_dns: bool,
     pub proxy_udp: bool,
     pub bypass_lan: bool,
+    #[serde(default)]
+    pub language: Language,
+    #[serde(default)]
+    pub proxy_failure: ProxyFailurePolicy,
 }
 
-/// Messages sent from the injector to the hook DLL.
+/// Messages sent from PProxy to the resident hook DLL.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum InjectorMessage {
-    /// First message after the hook connects; contains the active config.
+    /// Enable proxying with this configuration (used for initial injection or
+    /// re-enabling a disabled resident hook).
     Init { config: HookConfig },
-    /// Live configuration update for an already running hook.
+    /// Live configuration update for an enabled hook.
     Update { config: HookConfig },
-    /// Ask the hook to unhook everything and unload itself.
-    Shutdown,
+    /// Pause proxying: detours pass through to the original WinSock APIs while
+    /// the DLL stays resident for a later `Init`.
+    Disable,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,15 +94,21 @@ pub enum EventCategory {
     System,
 }
 
-/// Messages sent from the hook DLL to the injector.
+/// Messages sent from the hook DLL to PProxy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HookMessage {
+    /// Sent immediately when a PProxy client connects to the event pipe;
+    /// carries the hook's current state so a restarted PProxy can reattach.
     Hello {
         pid: u32,
         arch: String,
         version: String,
+        enabled: bool,
+        proxy_label: String,
     },
+    /// Emitted after `Init` / `Update` / `Disable` has been applied.
+    State { enabled: bool, proxy_label: String },
     Event {
         level: LogLevel,
         category: EventCategory,
@@ -172,6 +184,8 @@ mod tests {
             remote_dns: true,
             proxy_udp: true,
             bypass_lan: true,
+            language: Language::ZhCn,
+            proxy_failure: ProxyFailurePolicy::Block,
         }
     }
 
@@ -191,7 +205,7 @@ mod tests {
             InjectorMessage::Update {
                 config: sample_config(),
             },
-            InjectorMessage::Shutdown,
+            InjectorMessage::Disable,
         ];
         let mut buf = Vec::new();
         for msg in &msgs {
@@ -213,6 +227,12 @@ mod tests {
                 pid: 42,
                 arch: "x64".into(),
                 version: "0.1.0".into(),
+                enabled: true,
+                proxy_label: "127.0.0.1:7890".into(),
+            },
+            HookMessage::State {
+                enabled: false,
+                proxy_label: String::new(),
             },
             HookMessage::Event {
                 level: LogLevel::Info,
@@ -233,19 +253,28 @@ mod tests {
 
     #[test]
     fn json_wire_format_is_tagged() {
-        let encoded = encode_frame(&InjectorMessage::Shutdown).unwrap();
+        let encoded = encode_frame(&InjectorMessage::Disable).unwrap();
         assert_eq!(
             String::from_utf8(encoded).unwrap(),
-            "{\"type\":\"shutdown\"}\n"
+            "{\"type\":\"disable\"}\n"
         );
         let encoded = encode_frame(&HookMessage::Hello {
             pid: 7,
             arch: "x64".into(),
             version: "1".into(),
+            enabled: true,
+            proxy_label: "127.0.0.1:7890".into(),
         })
         .unwrap();
         let text = String::from_utf8(encoded).unwrap();
         assert!(text.contains("\"type\":\"hello\""), "{text}");
+        let encoded = encode_frame(&HookMessage::State {
+            enabled: false,
+            proxy_label: String::new(),
+        })
+        .unwrap();
+        let text = String::from_utf8(encoded).unwrap();
+        assert!(text.contains("\"type\":\"state\""), "{text}");
     }
 
     #[test]
@@ -266,10 +295,10 @@ mod tests {
 
     #[test]
     fn final_frame_without_newline_is_accepted() {
-        let bytes = br#"{"type":"shutdown"}"#.to_vec();
+        let bytes = br#"{"type":"disable"}"#.to_vec();
         let mut reader = Cursor::new(bytes);
         let msg: InjectorMessage = read_frame(&mut reader).unwrap().unwrap();
-        assert_eq!(msg, InjectorMessage::Shutdown);
+        assert_eq!(msg, InjectorMessage::Disable);
         let end: Option<InjectorMessage> = read_frame(&mut reader).unwrap();
         assert!(end.is_none());
     }

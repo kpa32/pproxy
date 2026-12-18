@@ -6,7 +6,7 @@
 
 - Windows 10/11 x64
 - Rust stable（`x86_64-pc-windows-msvc`）与 Visual Studio Build Tools（MSVC、Windows SDK）
-- 可选：`rustup target add i686-pc-windows-msvc`（构建 32 位 Hook DLL 与 WOW64 辅助程序）
+- 需要 `i686-pc-windows-msvc` target（`rustup target add i686-pc-windows-msvc`，构建 32 位 Hook DLL、WOW64 辅助程序与 WOW64 端到端测试靶机）
 - 推荐使用 `cargo-watch` / `just` 等工具提高效率（非必需）
 
 ## 本地验证
@@ -17,10 +17,13 @@
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo build --workspace
+cargo build -p pproxy-hook --target i686-pc-windows-msvc
+cargo build -p pproxy-wow64 --target i686-pc-windows-msvc
+cargo build -p pproxy-testkit --bin pproxy-test-target --target i686-pc-windows-msvc
 cargo test --workspace
 ```
 
-涉及窗口或渲染的改动，请使用 `scripts/screenshot.ps1` 更新 `docs/screenshots/` 中的截图并检查浅色 / 深色主题。
+涉及窗口或渲染的改动，请使用 `scripts/screenshot.ps1` 更新 `docs/screenshots/processes.png` 并检查浅色 / 深色及中 / 英文界面。涉及界面文案的改动请同时补齐中文与英文（`pproxy-app/src/i18n.rs` 与引擎/Hook 日志的 `pproxy_core::i18n::t`）。
 
 ## 代码规范
 

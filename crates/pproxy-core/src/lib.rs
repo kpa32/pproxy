@@ -8,14 +8,16 @@
 pub mod config;
 pub mod fakeip;
 pub mod http;
+pub mod i18n;
 pub mod ipc;
 pub mod rules;
 pub mod socks5;
 pub mod store;
 
 pub use config::{
-    CONFIG_SCHEMA_VERSION, Config, ConfigError, ProcessRule, ProxyProfile, ProxyProtocol, Settings,
-    ThemePreference, default_config_dir, default_config_path,
+    CONFIG_SCHEMA_VERSION, Config, ConfigError, Language, ProcessRule, ProxyFailurePolicy,
+    ProxyProfile, ProxyProtocol, Settings, ThemePreference, default_config_dir,
+    default_config_path,
 };
 pub use fakeip::{FAKE_IP_NETWORK, FakeIpPool, is_fake_ip};
 pub use ipc::{

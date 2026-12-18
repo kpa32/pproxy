@@ -14,11 +14,14 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use pproxy_core::{Config, LogLevel, ProxyProfile, ProxyProtocol, Settings, ThemePreference};
+use pproxy_core::{
+    Config, Language, LogLevel, ProxyProfile, ProxyProtocol, Settings, ThemePreference,
+};
 use pproxy_injector::process::Arch;
 use pproxy_injector::{Engine, ProcessInfo, SessionInfo};
 
-use crate::theme::{Palette, apply_theme, brand, with_alpha};
+use crate::i18n::{t, tf};
+use crate::theme::{Palette, apply_theme, with_alpha};
 use crate::tray::TrayHandle;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -37,12 +40,12 @@ impl NavPage {
         NavPage::Settings,
     ];
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self, lang: Language) -> &'static str {
         match self {
-            Self::Processes => "进程",
-            Self::Proxies => "出口",
-            Self::Logs => "日志",
-            Self::Settings => "设置",
+            Self::Processes => t(lang, "进程", "Processes"),
+            Self::Proxies => t(lang, "出口", "Proxies"),
+            Self::Logs => t(lang, "日志", "Logs"),
+            Self::Settings => t(lang, "设置", "Settings"),
         }
     }
 
@@ -121,9 +124,14 @@ pub struct PProxyApp {
 }
 
 impl PProxyApp {
+    pub fn lang(&self) -> Language {
+        self.config.settings.language
+    }
+
     pub fn new(engine: Arc<Engine>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let config = engine.config();
         apply_theme(config.settings.theme, Some(window), cx);
+        crate::window_chrome::apply_rounded_corners(window);
         // The engine's watcher scans processes in the background immediately;
         // read its current snapshot without blocking window creation on a
         // synchronous Toolhelp scan.
@@ -132,9 +140,15 @@ impl PProxyApp {
         let initial = engine.logs_since(0);
         let last_id = initial.last().map(|e| e.id).unwrap_or(0);
         let entries: Vec<_> = initial.into_iter().rev().take(500).rev().collect();
+        let lang = config.settings.language;
 
-        let process_search =
-            cx.new(|cx| InputState::new(window, cx).placeholder("搜索进程名、PID 或路径"));
+        let process_search = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t(
+                lang,
+                "搜索进程名、PID 或路径",
+                "Search name, PID or path",
+            ))
+        });
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.subscribe(
             &process_search,
@@ -174,16 +188,12 @@ impl PProxyApp {
 
         // System tray: closing the window hides it to the tray; the tray menu
         // can restore or quit the application.
-        let tray = TrayHandle::start();
+        let tray = TrayHandle::start(lang);
         if let Some(tray_handle) = &tray {
             let tray_for_close = tray_handle.clone();
             window.on_window_should_close(cx, move |_window, _cx| {
-                if tray_for_close.hide_main_window() {
-                    tray_for_close.notify_background_once();
-                    false
-                } else {
-                    true
-                }
+                // Hide silently to the tray; no balloon / system prompt.
+                !tray_for_close.hide_main_window()
             });
             let show_flag = tray_handle.show_flag();
             let quit_flag = tray_handle.quit_flag();
@@ -358,7 +368,11 @@ impl PProxyApp {
         let query = self.process_search.read(cx).value().trim().to_lowercase();
         let filter_proxied = self.filter_proxied;
         let matches = |proc_info: &ProcessInfo, sessions: &[SessionInfo]| {
-            if filter_proxied && !sessions.iter().any(|s| s.pid == proc_info.pid) {
+            if filter_proxied
+                && !sessions
+                    .iter()
+                    .any(|s| s.pid == proc_info.pid && s.state.is_live())
+            {
                 return false;
             }
             if query.is_empty() {
@@ -426,9 +440,14 @@ impl PProxyApp {
         if self.injecting.contains(&pid) {
             return;
         }
+        let lang = self.lang();
         let Some(profile) = self.resolve_profile_for(&process_name) else {
             window.push_notification(
-                Notification::warning("还没有可用的出口，请在「出口」页添加一个代理配置"),
+                Notification::warning(t(
+                    lang,
+                    "还没有可用的出口，请在「出口」页添加一个代理配置",
+                    "No egress available. Add a proxy on the Proxies page first.",
+                )),
                 cx,
             );
             self.nav = NavPage::Proxies;
@@ -446,15 +465,24 @@ impl PProxyApp {
             move || engine.inject_process(pid, &profile_id),
             move |app, result, window, cx| {
                 app.injecting.remove(&pid);
+                let lang = app.lang();
                 match result {
                     Ok(()) => window.push_notification(
-                        Notification::success(format!(
-                            "{process_name} 已接入出口「{profile_name}」"
+                        Notification::success(tf(
+                            lang,
+                            || format!("{process_name} 已接入出口「{profile_name}」"),
+                            || format!("{process_name} now uses egress \"{profile_name}\""),
                         )),
                         cx,
                     ),
-                    Err(err) => window
-                        .push_notification(Notification::error(format!("注入失败: {err}")), cx),
+                    Err(err) => window.push_notification(
+                        Notification::error(tf(
+                            lang,
+                            || format!("注入失败: {err}"),
+                            || format!("Injection failed: {err}"),
+                        )),
+                        cx,
+                    ),
                 }
                 app.tick(cx);
             },
@@ -480,13 +508,24 @@ impl PProxyApp {
             move || engine.stop_process(pid),
             move |app, result, window, cx| {
                 app.injecting.remove(&pid);
+                let lang = app.lang();
                 match result {
                     Ok(()) => window.push_notification(
-                        Notification::success(format!("已停止代理 {process_name}")),
+                        Notification::success(tf(
+                            lang,
+                            || format!("已暂停代理 {process_name}"),
+                            || format!("Proxy paused for {process_name}"),
+                        )),
                         cx,
                     ),
-                    Err(err) => window
-                        .push_notification(Notification::error(format!("停止失败: {err}")), cx),
+                    Err(err) => window.push_notification(
+                        Notification::error(tf(
+                            lang,
+                            || format!("停止失败: {err}"),
+                            || format!("Failed to pause: {err}"),
+                        )),
+                        cx,
+                    ),
                 }
                 app.tick(cx);
             },
@@ -533,10 +572,8 @@ impl PProxyApp {
                 ProxyProtocol::Socks5,
             ),
         };
-        let mk = |window: &mut Window,
-                  cx: &mut Context<Self>,
-                  placeholder: &'static str,
-                  value: String| {
+        let lang = self.lang();
+        let mk = |window: &mut Window, cx: &mut Context<Self>, placeholder: &str, value: String| {
             let placeholder = placeholder.to_string();
             cx.new(|cx| {
                 InputState::new(window, cx)
@@ -544,11 +581,25 @@ impl PProxyApp {
                     .default_value(value)
             })
         };
-        let name = mk(window, cx, "例如：本地 Clash", name_v);
-        let host = mk(window, cx, "127.0.0.1 或 proxy.example.com", host_v);
+        let name = mk(
+            window,
+            cx,
+            t(lang, "例如：本地 Clash", "e.g. Local Clash"),
+            name_v,
+        );
+        let host = mk(
+            window,
+            cx,
+            t(
+                lang,
+                "127.0.0.1 或 proxy.example.com",
+                "127.0.0.1 or proxy.example.com",
+            ),
+            host_v,
+        );
         let port = mk(window, cx, "7890", port_v);
-        let username = mk(window, cx, "可选", user_v);
-        let password = mk(window, cx, "可选", pass_v);
+        let username = mk(window, cx, t(lang, "可选", "Optional"), user_v);
+        let password = mk(window, cx, t(lang, "可选", "Optional"), pass_v);
         self.profile_form = Some(ProfileForm {
             editing_id,
             name,
@@ -574,11 +625,19 @@ impl PProxyApp {
         let protocol = form.protocol;
         let editing_id = form.editing_id.clone();
 
+        let lang = self.lang();
         let port: u16 = match port_text.trim().parse::<u16>() {
             Ok(p) if p > 0 => p,
             _ => {
                 if let Some(form) = self.profile_form.as_mut() {
-                    form.error = Some("端口必须是 1-65535 之间的数字".into());
+                    form.error = Some(
+                        t(
+                            lang,
+                            "端口必须是 1-65535 之间的数字",
+                            "Port must be a number between 1 and 65535",
+                        )
+                        .to_string(),
+                    );
                 }
                 cx.notify();
                 return;
@@ -603,15 +662,28 @@ impl PProxyApp {
         };
         match result {
             Ok(()) => {
-                let verb = if editing_id.is_some() {
-                    "已更新"
-                } else {
-                    "已添加"
-                };
+                let updated = editing_id.is_some();
                 self.profile_form = None;
                 self.config = self.engine.config();
+                let lang = self.lang();
                 window.push_notification(
-                    Notification::success(format!("{verb}出口「{}」", profile.name)),
+                    Notification::success(tf(
+                        lang,
+                        || {
+                            format!(
+                                "{}出口「{}」",
+                                if updated { "已更新" } else { "已添加" },
+                                profile.name
+                            )
+                        },
+                        || {
+                            format!(
+                                "{} egress \"{}\"",
+                                if updated { "Updated" } else { "Added" },
+                                profile.name
+                            )
+                        },
+                    )),
                     cx,
                 );
                 cx.notify();
@@ -646,6 +718,7 @@ impl PProxyApp {
             cx,
             move || engine.test_profile(&profile),
             move |app, result, window, cx| {
+                let lang = app.lang();
                 match result {
                     Ok(outcome) => {
                         let latency = outcome.latency_ms;
@@ -658,8 +731,10 @@ impl PProxyApp {
                             },
                         );
                         window.push_notification(
-                            Notification::success(format!(
-                                "连接成功 · {latency} ms · 经由 {probe}"
+                            Notification::success(tf(
+                                lang,
+                                || format!("连接成功 · {latency} ms · 经由 {probe}"),
+                                || format!("Connected · {latency} ms · via {probe}"),
                             )),
                             cx,
                         );
@@ -669,7 +744,11 @@ impl PProxyApp {
                         app.probe_states
                             .insert(profile_id.clone(), ProbeState::Err(message.clone()));
                         window.push_notification(
-                            Notification::error(format!("连接测试失败: {message}")),
+                            Notification::error(tf(
+                                lang,
+                                || format!("连接测试失败: {message}"),
+                                || format!("Connection test failed: {message}"),
+                            )),
                             cx,
                         );
                     }
@@ -680,6 +759,7 @@ impl PProxyApp {
     }
 
     pub fn set_default_profile(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let lang = self.lang();
         match self.engine.set_default_profile(id) {
             Ok(()) => {
                 self.config = self.engine.config();
@@ -689,12 +769,22 @@ impl PProxyApp {
                     .map(|p| p.name.clone())
                     .unwrap_or_default();
                 window.push_notification(
-                    Notification::success(format!("已将「{name}」设为默认出口")),
+                    Notification::success(tf(
+                        lang,
+                        || format!("已将「{name}」设为默认出口"),
+                        || format!("Set \"{name}\" as default egress"),
+                    )),
                     cx,
                 );
             }
-            Err(err) => window
-                .push_notification(Notification::error(format!("设置默认出口失败: {err}")), cx),
+            Err(err) => window.push_notification(
+                Notification::error(tf(
+                    lang,
+                    || format!("设置默认出口失败: {err}"),
+                    || format!("Failed to set default egress: {err}"),
+                )),
+                cx,
+            ),
         }
         cx.notify();
     }
@@ -709,10 +799,20 @@ impl PProxyApp {
             move || engine.remove_profile(&id_for_task),
             move |app, result, window, cx| {
                 app.probe_states.remove(&id);
+                let lang = app.lang();
                 match result {
-                    Ok(()) => window.push_notification(Notification::success("出口已删除"), cx),
-                    Err(err) => window
-                        .push_notification(Notification::error(format!("删除失败: {err}")), cx),
+                    Ok(()) => window.push_notification(
+                        Notification::success(t(lang, "出口已删除", "Egress deleted")),
+                        cx,
+                    ),
+                    Err(err) => window.push_notification(
+                        Notification::error(tf(
+                            lang,
+                            || format!("删除失败: {err}"),
+                            || format!("Delete failed: {err}"),
+                        )),
+                        cx,
+                    ),
                 }
                 app.config = app.engine.config();
                 app.tick(cx);
@@ -737,20 +837,30 @@ impl PProxyApp {
             .profile(profile_id)
             .map(|p| p.name.clone())
             .unwrap_or_default();
+        let lang = self.lang();
         match self.engine.upsert_rule(process_name, profile_id, auto_flag) {
             Ok(()) => {
                 self.config = self.engine.config();
                 self.picker = None;
                 window.push_notification(
-                    Notification::success(format!(
-                        "已为 {process_name} 绑定出口「{profile_name}」"
+                    Notification::success(tf(
+                        lang,
+                        || format!("已为 {process_name} 绑定出口「{profile_name}」"),
+                        || format!("Bound {process_name} to egress \"{profile_name}\""),
                     )),
                     cx,
                 );
             }
             Err(err) => {
                 self.picker = None;
-                window.push_notification(Notification::error(format!("绑定失败: {err}")), cx);
+                window.push_notification(
+                    Notification::error(tf(
+                        lang,
+                        || format!("绑定失败: {err}"),
+                        || format!("Bind failed: {err}"),
+                    )),
+                    cx,
+                );
             }
         }
         cx.notify();
@@ -758,17 +868,27 @@ impl PProxyApp {
 
     pub fn unbind_rule(&mut self, process_name: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.picker = None;
+        let lang = self.lang();
         match self.engine.remove_rule(process_name) {
             Ok(()) => {
                 self.config = self.engine.config();
                 window.push_notification(
-                    Notification::info(format!("已解除 {process_name} 的出口绑定")),
+                    Notification::info(tf(
+                        lang,
+                        || format!("已解除 {process_name} 的出口绑定"),
+                        || format!("Removed egress binding for {process_name}"),
+                    )),
                     cx,
                 );
             }
-            Err(err) => {
-                window.push_notification(Notification::error(format!("解除绑定失败: {err}")), cx)
-            }
+            Err(err) => window.push_notification(
+                Notification::error(tf(
+                    lang,
+                    || format!("解除绑定失败: {err}"),
+                    || format!("Failed to remove binding: {err}"),
+                )),
+                cx,
+            ),
         }
         cx.notify();
     }
@@ -782,15 +902,37 @@ impl PProxyApp {
         let mut settings = self.engine.config().settings;
         edit(&mut settings);
         let theme_changed = settings.theme != self.config.settings.theme;
+        let language_changed = settings.language != self.config.settings.language;
         match self.engine.set_settings(settings.clone()) {
             Ok(()) => {
                 self.config = self.engine.config();
                 if theme_changed {
                     apply_theme(settings.theme, Some(window), cx);
                 }
+                if language_changed {
+                    let lang = settings.language;
+                    self.process_search.update(cx, |input, cx| {
+                        input.set_placeholder(
+                            t(lang, "搜索进程名、PID 或路径", "Search name, PID or path"),
+                            window,
+                            cx,
+                        );
+                    });
+                    if let Some(tray) = &self.tray {
+                        tray.set_language(lang);
+                    }
+                }
             }
             Err(err) => {
-                window.push_notification(Notification::error(format!("保存设置失败: {err}")), cx)
+                let lang = self.lang();
+                window.push_notification(
+                    Notification::error(tf(
+                        lang,
+                        || format!("保存设置失败: {err}"),
+                        || format!("Failed to save settings: {err}"),
+                    )),
+                    cx,
+                )
             }
         }
         cx.notify();
@@ -814,7 +956,15 @@ impl PProxyApp {
                 self.config = self.engine.config();
             }
             Err(err) => {
-                window.push_notification(Notification::error(format!("更新规则失败: {err}")), cx)
+                let lang = self.lang();
+                window.push_notification(
+                    Notification::error(tf(
+                        lang,
+                        || format!("更新规则失败: {err}"),
+                        || format!("Failed to update rule: {err}"),
+                    )),
+                    cx,
+                )
             }
         }
         cx.notify();
@@ -826,7 +976,15 @@ impl PProxyApp {
                 self.config = self.engine.config();
             }
             Err(err) => {
-                window.push_notification(Notification::error(format!("删除规则失败: {err}")), cx)
+                let lang = self.lang();
+                window.push_notification(
+                    Notification::error(tf(
+                        lang,
+                        || format!("删除规则失败: {err}"),
+                        || format!("Failed to delete rule: {err}"),
+                    )),
+                    cx,
+                )
             }
         }
         cx.notify();
@@ -844,31 +1002,32 @@ impl PProxyApp {
     }
 
     fn render_sidebar(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let lang = self.lang();
         let live_sessions = self.sessions.iter().filter(|s| s.state.is_live()).count();
         let default_profile = self.config.default_profile().map(|p| p.name.clone());
 
         let mut nav_items = Vec::new();
         for (index, page) in NavPage::ALL.into_iter().enumerate() {
             let active = self.nav == page;
-            let icon_color = if active { brand() } else { p.muted_fg };
-            let text_color = if active { brand() } else { p.sidebar_fg };
-            let mut item = h_flex()
+            let icon_color = if active { p.accent_text } else { p.muted_fg };
+            let text_color = if active { p.accent_text } else { p.sidebar_fg };
+            let item = h_flex()
                 .id(ElementId::Name(format!("nav-{index}").into()))
                 .w_full()
                 .items_center()
-                .gap(px(10.))
-                .px(px(10.))
-                .py(px(8.))
-                .rounded(px(9.))
+                .gap(px(9.))
+                .px(px(9.))
+                .py(px(7.))
+                .rounded(px(7.))
                 .cursor_pointer()
-                .text_sm()
+                .text_size(px(13.))
                 .font_weight(if active {
                     FontWeight::SEMIBOLD
                 } else {
-                    FontWeight::MEDIUM
+                    FontWeight::NORMAL
                 })
                 .text_color(text_color)
-                .when(active, |el| el.bg(p.brand_soft()))
+                .when(active, |el| el.bg(p.accent_soft))
                 .when(!active, |el| {
                     el.hover(|style| style.bg(with_alpha(p.accent, 0.8)))
                 })
@@ -877,20 +1036,10 @@ impl PProxyApp {
                 }))
                 .child(
                     Icon::new(page.icon())
-                        .with_size(px(16.))
+                        .with_size(px(15.))
                         .text_color(icon_color),
                 )
-                .child(page.label());
-            if active {
-                item = item.child(
-                    div()
-                        .ml_auto()
-                        .w(px(5.))
-                        .h(px(5.))
-                        .rounded(px(999.))
-                        .bg(brand()),
-                );
-            }
+                .child(page.label(lang));
             nav_items.push(item);
         }
 
@@ -901,31 +1050,31 @@ impl PProxyApp {
         };
 
         v_flex()
-            .w(px(224.))
+            .w(px(208.))
             .h_full()
             .flex_none()
             .bg(p.sidebar)
             .border_r_1()
             .border_color(p.sidebar_border)
-            .px(px(14.))
-            .py(px(18.))
+            .px(px(12.))
+            .py(px(14.))
             .child(
                 h_flex()
                     .items_center()
-                    .gap(px(10.))
-                    .px(px(6.))
+                    .gap(px(9.))
+                    .px(px(4.))
                     .child(
                         div()
-                            .size(px(34.))
-                            .rounded(px(10.))
+                            .size(px(30.))
+                            .rounded(px(8.))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .bg(brand())
+                            .bg(p.ink)
                             .child(
                                 Icon::new(IconName::Network)
-                                    .with_size(px(18.))
-                                    .text_color(hsla(0., 0., 1., 1.)),
+                                    .with_size(px(16.))
+                                    .text_color(p.ink_fg),
                             ),
                     )
                     .child(
@@ -933,59 +1082,58 @@ impl PProxyApp {
                             .gap(px(1.))
                             .child(
                                 div()
-                                    .text_size(px(16.))
-                                    .font_weight(FontWeight::BOLD)
+                                    .text_size(px(15.))
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.sidebar_fg)
                                     .child("PProxy"),
                             )
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(p.muted_fg)
-                                    .child("按进程代理"),
-                            ),
+                            .child(div().text_size(px(11.)).text_color(p.muted_fg).child(t(
+                                lang,
+                                "按进程代理",
+                                "Per-process proxy",
+                            ))),
                     ),
             )
             .child(
                 div()
-                    .mt(px(22.))
-                    .mb(px(6.))
-                    .px(px(10.))
-                    .text_size(px(10.))
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .mt(px(18.))
+                    .mb(px(5.))
+                    .px(px(9.))
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(p.muted_fg)
-                    .child("导航"),
+                    .child(t(lang, "导航", "Navigation")),
             )
-            .child(v_flex().gap(px(3.)).children(nav_items))
+            .child(v_flex().gap(px(2.)).children(nav_items))
             .child(
                 v_flex()
                     .mt_auto()
-                    .gap(px(8.))
-                    .p(px(12.))
-                    .rounded(px(12.))
+                    .gap(px(7.))
+                    .p(px(10.))
+                    .rounded(px(9.))
                     .bg(p.muted)
                     .border_1()
                     .border_color(p.border)
                     .child(
                         h_flex()
                             .items_center()
-                            .gap(px(8.))
+                            .gap(px(7.))
                             .child(
                                 div()
-                                    .size(px(7.))
+                                    .size(px(6.))
                                     .rounded(px(999.))
                                     .bg(status_color)
                                     .flex_none(),
                             )
                             .child(
                                 div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(p.fg)
                                     .child(if live_sessions > 0 {
-                                        "代理运行中"
+                                        t(lang, "代理运行中", "Proxying")
                                     } else {
-                                        "待命中"
+                                        t(lang, "待命中", "Idle")
                                     }),
                             )
                             .child(
@@ -993,7 +1141,11 @@ impl PProxyApp {
                                     .ml_auto()
                                     .text_size(px(11.))
                                     .text_color(p.muted_fg)
-                                    .child(format!("{live_sessions} 个进程")),
+                                    .child(tf(
+                                        lang,
+                                        || format!("{live_sessions} 个进程"),
+                                        || format!("{live_sessions} active"),
+                                    )),
                             ),
                     )
                     .child(
@@ -1007,12 +1159,11 @@ impl PProxyApp {
                                     .with_size(px(12.))
                                     .text_color(p.muted_fg),
                             )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .truncate()
-                                    .child(default_profile.unwrap_or_else(|| "未配置出口".into())),
-                            ),
+                            .child(div().flex_1().truncate().child(
+                                default_profile.unwrap_or_else(|| {
+                                    t(lang, "未配置出口", "No egress configured").into()
+                                }),
+                            )),
                     ),
             )
     }
@@ -1030,6 +1181,7 @@ impl PProxyApp {
 impl Render for PProxyApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::new(cx);
+        let lang = self.lang();
         let live_sessions = self.sessions.iter().filter(|s| s.state.is_live()).count();
         let status_color = if live_sessions > 0 {
             p.success
@@ -1037,43 +1189,34 @@ impl Render for PProxyApp {
             p.muted_fg
         };
         let status_text = if live_sessions > 0 {
-            format!("{live_sessions} 个进程代理中")
+            tf(
+                lang,
+                || format!("{live_sessions} 个进程代理中"),
+                || format!("{live_sessions} proxying"),
+            )
         } else {
-            "待命中".to_string()
+            t(lang, "待命中", "Idle").to_string()
         };
         let title_bar = TitleBar::new()
             .bg(p.bg)
+            .border_b_1()
+            .border_color(p.border)
             .child(
                 h_flex()
                     .items_center()
                     .gap(px(8.))
                     .child(
                         div()
-                            .size(px(18.))
-                            .rounded(px(5.))
-                            .bg(brand())
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                Icon::new(IconName::Network)
-                                    .with_size(px(12.))
-                                    .text_color(hsla(0., 0., 1., 1.)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(13.))
+                            .text_size(px(12.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.fg)
                             .child("PProxy"),
                     )
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(p.muted_fg)
-                            .child("按进程代理"),
-                    ),
+                    .child(div().text_size(px(11.)).text_color(p.muted_fg).child(t(
+                        lang,
+                        "按进程代理",
+                        "Per-process proxy",
+                    ))),
             )
             .child(
                 h_flex()

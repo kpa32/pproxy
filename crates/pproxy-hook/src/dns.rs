@@ -15,7 +15,7 @@ use windows_sys::Win32::Networking::WinSock::{
     SOCK_STREAM, SOCKADDR, SOCKADDR_IN,
 };
 
-use crate::state::{current_config, log_event, passthrough, pool};
+use crate::state::{current_config, log_event, passthrough, pool, tr_format};
 use crate::sys::{self, SockAddrBuf, fill_sockaddr};
 
 struct FakeNode4 {
@@ -338,7 +338,10 @@ pub unsafe extern "system" fn getaddrinfo_detour(
     log_event(
         LogLevel::Info,
         EventCategory::Dns,
-        format!("getaddrinfo {host} → {ip}（由代理解析）"),
+        tr_format(
+            || format!("getaddrinfo {host} → {ip}（由代理解析）"),
+            || format!("getaddrinfo {host} → {ip} (resolved by proxy)"),
+        ),
     );
     sys::set_error(0);
     unsafe {
@@ -396,7 +399,10 @@ pub unsafe extern "system" fn getaddrinfo_w_detour(
     log_event(
         LogLevel::Info,
         EventCategory::Dns,
-        format!("GetAddrInfoW {host} → {ip}（由代理解析）"),
+        tr_format(
+            || format!("GetAddrInfoW {host} → {ip}（由代理解析）"),
+            || format!("GetAddrInfoW {host} → {ip} (resolved by proxy)"),
+        ),
     );
     sys::set_error(0);
     unsafe {

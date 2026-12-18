@@ -5,17 +5,18 @@
 //! `EnumWindows`, so GPUI does not need to expose platform handles.
 
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use pproxy_core::Language;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::Shell::{
-    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+    Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
@@ -44,7 +45,33 @@ struct TrayRuntime {
     show_flag: Arc<AtomicBool>,
     /// Set by the tray thread when the user picks "退出 PProxy".
     quit_flag: Arc<AtomicBool>,
-    balloon_shown: AtomicBool,
+    language: AtomicU8,
+}
+
+fn language_code(language: Language) -> u8 {
+    match language {
+        Language::ZhCn => 0,
+        Language::En => 1,
+    }
+}
+
+fn decode_language(code: u8) -> Language {
+    if code == 1 {
+        Language::En
+    } else {
+        Language::ZhCn
+    }
+}
+
+fn localize(lang: Language, zh: &'static str, en: &'static str) -> &'static str {
+    match lang {
+        Language::ZhCn => zh,
+        Language::En => en,
+    }
+}
+
+fn tooltip_text(lang: Language) -> &'static str {
+    localize(lang, "PProxy - 按进程代理", "PProxy - Per-process proxy")
 }
 
 static RUNTIME: OnceLock<Arc<TrayRuntime>> = OnceLock::new();
@@ -161,9 +188,10 @@ fn show_tray_menu(owner: HWND) {
     if menu.is_null() {
         return;
     }
-    let show = wide("显示主窗口");
-    let hide = wide("隐藏到托盘");
-    let quit = wide("退出 PProxy");
+    let lang = decode_language(rt.language.load(Ordering::SeqCst));
+    let show = wide(localize(lang, "显示主窗口", "Show Window"));
+    let hide = wide(localize(lang, "隐藏到托盘", "Hide to Tray"));
+    let quit = wide(localize(lang, "退出 PProxy", "Quit PProxy"));
     unsafe {
         AppendMenuW(menu, MF_STRING, MENU_SHOW, show.as_ptr());
         AppendMenuW(menu, MF_STRING, MENU_HIDE, hide.as_ptr());
@@ -312,10 +340,11 @@ fn tray_thread(rt: Arc<TrayRuntime>) {
         }
     }
 
+    let lang = decode_language(rt.language.load(Ordering::SeqCst));
     let mut nid = base_nid(hwnd, icon);
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = TRAY_CALLBACK;
-    copy_wide("PProxy - 按进程代理", &mut nid.szTip);
+    copy_wide(tooltip_text(lang), &mut nid.szTip);
     if unsafe { Shell_NotifyIconW(NIM_ADD, &nid) } == 0 {
         let err = unsafe { windows_sys::Win32::Foundation::GetLastError() };
         eprintln!("[pproxy] Shell_NotifyIconW(NIM_ADD) failed: {err}");
@@ -350,14 +379,14 @@ pub struct TrayHandle {
 
 impl TrayHandle {
     /// Start the tray thread. Returns `None` if the thread could not spawn.
-    pub fn start() -> Option<Arc<Self>> {
+    pub fn start(language: Language) -> Option<Arc<Self>> {
         let runtime = Arc::new(TrayRuntime {
             main_hwnd: AtomicIsize::new(find_main_window() as isize),
             tray_hwnd: AtomicIsize::new(0),
             icon: AtomicIsize::new(0),
             show_flag: Arc::new(AtomicBool::new(false)),
             quit_flag: Arc::new(AtomicBool::new(false)),
-            balloon_shown: AtomicBool::new(false),
+            language: AtomicU8::new(language_code(language)),
         });
         let _ = RUNTIME.set(runtime.clone());
         let rt = runtime.clone();
@@ -391,24 +420,19 @@ impl TrayHandle {
         true
     }
 
-    /// Show a one-time balloon informing the user the app is in the tray.
-    pub fn notify_background_once(&self) {
-        if self.runtime.balloon_shown.swap(true, Ordering::SeqCst) {
-            return;
-        }
+    /// Update the tray language and refresh its tooltip.
+    pub fn set_language(&self, language: Language) {
+        self.runtime
+            .language
+            .store(language_code(language), Ordering::SeqCst);
         let tray_hwnd = self.runtime.tray_hwnd.load(Ordering::SeqCst) as HWND;
         if tray_hwnd.is_null() {
             return;
         }
         let icon = self.runtime.icon.load(Ordering::SeqCst) as HICON;
         let mut nid = base_nid(tray_hwnd, icon);
-        nid.uFlags = NIF_INFO;
-        nid.dwInfoFlags = NIIF_INFO;
-        copy_wide("PProxy 仍在后台运行", &mut nid.szInfoTitle);
-        copy_wide(
-            "已最小化到系统托盘，点击托盘图标可重新打开窗口。",
-            &mut nid.szInfo,
-        );
+        nid.uFlags = NIF_TIP;
+        copy_wide(tooltip_text(language), &mut nid.szTip);
         unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
     }
 
@@ -469,7 +493,7 @@ mod tests {
 
     #[test]
     fn tray_thread_creates_message_window_and_shuts_down() {
-        let tray = TrayHandle::start().expect("tray handle");
+        let tray = TrayHandle::start(Language::ZhCn).expect("tray handle");
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while tray.runtime.tray_hwnd.load(Ordering::SeqCst) == 0
             && std::time::Instant::now() < deadline
