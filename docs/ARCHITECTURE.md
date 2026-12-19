@@ -168,6 +168,17 @@ pproxy_hook.dll
 - **品牌资源**：`assets/pproxy.ico`（由 `cargo run -p pproxy-app --example gen_icon` 生成，多尺寸 PNG 载荷）与版本信息通过 `build.rs` + `embed-resource` 嵌入 `pproxy.exe`
 - **主题**：柔和炭灰/浅灰中性色（非纯黑）+ 翡翠绿强调色：`ink #047857`（亮）/ `#238636`（暗），`accent_text #047857` / `#3fb950`，`accent_soft #ecfdf5` / `#14261b`，正文字色 `#24292f` / `#e6e8eb`，标题栏 `title_bg #e8ecef` / `#0f1114`，外描边 `window_border #c5ced6` / `#3a424c`；`apply_theme` 同时把配色投影到 gpui-component（按钮 `primary`、开关、焦点环、通知等）
 - **多语言**：`Settings.language`（`zh_cn` / `en`），UI 文案使用 `i18n::t/tf` 内联双语，引擎与 Hook 日志通过 `pproxy_core::i18n::t` 选择语言；切换语言会更新搜索框占位符、托盘菜单与已启用 Hook 的日志语言；系统/安装包文案（README、Inno Setup 安装向导中/英文）同步提供
+- **管理员权限与自动提权**：GPUI 0.3.0 嵌入 `asInvoker` manifest，额外添加 `requireAdministrator` manifest 会导致 CVTRES 资源冲突，因此 `main.rs` 在创建应用前通过 `OpenProcessToken` + `GetTokenInformation(TokenElevation)` 检查当前令牌；未提权时调用 `ShellExecuteW("runas", current_exe)` 触发标准 Windows UAC 弹窗重新启动自身，然后退出未提权实例（成功启动退出码 0；取消/失败弹出简短说明后退出码 1）。`pproxy-injector::winutil::is_process_elevated` 同样用于失败原因分类（权限不足 vs 受保护进程）。注意：直接双击或非管理员终端运行 `pproxy.exe` 会弹出 UAC；`cargo test` 不执行 `main`，不受影响；截图自动化脚本需在已提权终端运行。
+
+### 6.1 注入失败信息层级
+
+- **渲染/引擎分层**：引擎 `inject_internal` 把 `InjectError` 归类为简短用户文案（`EngineInner::friendly_injection_error`，如「目标进程拒绝加载 Hook DLL（通常受沙箱或安全策略保护）」「访问被拒绝（受保护进程）」「缺少 Hook DLL」「注入超时」），原始 Win32/管道错误仅通过 `log_injection_error` 写入日志页；`injection_failures -> {pid, message}` 暴露给 UI。
+- **自动重试与日志节流**：后台自动注入对失败 PID 最多尝试 3 次（8s 退避）；`LoadLibraryFailed` 属于确定性沙箱拒绝，首次失败即记满重试上限、不再重试，且只记一条 `Info` 级技术日志（不产生告警刷屏）；手动重试、规则重新应用、新进程启动或删除规则会清除/重置失败状态。
+- **UI 信息层级（避免满屏红色）**：
+  - 单个进程行：无会话且存在失败记录时显示「注入失败」+ 简短原因 + 「重试」；
+  - 分组行/实例弹窗：只要该 exe 已有至少一个实例注入成功（`injected > 0`，通常是浏览器主进程/GPU 进程），其余拒绝注入的实例不算错误——分组行显示正常代理/已注入状态与中性「N 个辅助进程已跳过」说明；实例弹窗不渲染这些红色行，而是在列表底部合并为一条中性信息卡（说明受沙箱保护、不直接联网、不会重试，并列出 PID）；「全部代理」不会重试被跳过的 PID；规则页同样把这类失败显示为中性「辅助进程已跳过」；
+  - 仅当 `injected == 0`（没有任何实例被注入，应用实际未代理）时，分组、实例行和规则页才显示红色「注入失败 / 无法注入」及可操作的重试；
+  - 规则应用/批量注入提示：只要部分实例成功，用成功/信息通知并注明跳过的辅助进程数量，不再用红色警告刷屏；单进程失败通知也使用简短原因，技术细节引导查看日志。
 
 ## 7. 测试架构
 

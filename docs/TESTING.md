@@ -31,7 +31,7 @@ cargo test -p pproxy-testkit --test e2e -- --nocapture
 | Crate | 覆盖内容 |
 | --- | --- |
 | `pproxy-core` | 配置增删改 / 规则归一化 / 校验、默认策略 `Block` 与缺省字段反序列化、配置存储原子写与 BOM / 损坏 / 版本处理、`~/.pproxy` 默认路径、SOCKS5 客户端编解码与错误分支、HTTP CONNECT 编解码、假 IP 池分配 / 回查 / 淘汰、绕过规则边界、IPC 分帧与超限保护、i18n 选择 |
-| `pproxy-injector` | 进程枚举与快照缓存（重复刷新复用 path / arch）/ 架构查询 / 存活判断 / 模块基址、DLL 与 WOW64 辅助程序查找、WOW64 地址输出解析、管道客户端连接超时 / 往返 / 多帧合并 / EOF、出口探针与拒绝路径、引擎配置持久化 / 日志环形缓冲 / 错误路径 |
+| `pproxy-injector` | 进程枚举与快照缓存（重复刷新复用 path / arch）/ 架构查询 / 存活判断 / 模块基址、DLL 与 WOW64 辅助程序查找、WOW64 地址输出解析、管道客户端连接超时 / 往返 / 多帧合并 / EOF、出口探针与拒绝路径、引擎配置持久化 / 日志环形缓冲 / 错误路径、注入失败用户文案归类（隐藏 Win32/LoadLibraryW 细节、中英文切换） |
 | `pproxy-hook` | sockaddr ↔ Target 转换（IPv4/IPv6/IPv4-mapped）、代理 sockaddr 构造、DNS 决策矩阵、服务名解析、伪造 ADDRINFO 链表构造、路由判定（本地 / 局域网 / 公网 / 假 IP）、主机名解析、UDP 最近目的映射、FD_SET / WSABUF 辅助函数、Hook 管道服务端与客户端断开重建、事件线程阻塞连接时的安全停止（CancelSynchronousIo）、Windows connect 失败后 socket 可复用性 |
 | `pproxy-app` | 品牌托盘 `HICON` 生成、多分辨率 ICO 生成（PNG 载荷校验）、进程图标提取（当前可执行文件 → 合法 PNG）、缺失路径返回 `None`、托盘消息窗口创建 / 清理、托盘提示文本截断、便携模式配置路径解析、16:9 窗口尺寸适配高 DPI 小屏、圆角半径 DPI 缩放、进程视图按 exe 合并分组 / 同名搜索匹配全部实例 / PID 搜索匹配单实例 / 仅已代理过滤、规则名校验（裸文件名、自动补 `.exe`、拒绝路径与通配符）、日志状态模型（筛选视图增量更新/最新在上、20,000 条容量淘汰与筛选对齐） |
 
@@ -57,7 +57,7 @@ cargo test -p pproxy-testkit --test e2e -- --nocapture
 | `unload_under_auto_inject_rule_is_not_reinjected_until_proxy_or_rule_reapplied` | 规则 auto_inject 开启时卸载运行中进程，等待多个 watcher 周期也不被重注；手动「代理」或 `apply_rule_now` 解除抑制并恢复代理；原进程退出后同名新进程仍正常自动注入 |
 | `unload_aborts_while_app_holds_fake_dns_result_then_succeeds_after_free` | 靶机持有 Hook 分配的假 `ADDRINFO` 时卸载必须安全中止、保留 DLL 并恢复原 Active 状态；靶机释放后仍可正常操作并退出 |
 | `unload_all_unloads_multiple_processes` | 两个已注入靶机进程一次 `unload_all` 全部安全卸载，DLL 消失、会话清空、进程存活并恢复直连 |
-| `injection_failure_is_recorded_reported_and_cleared_on_rule_removal` | 注入失败（缺失 DLL）会记录失败原因并通过 `injection_failures` 暴露给 UI；`apply_rule_now` 统计失败；删除规则清除失败标记 |
+| `injection_failure_is_recorded_reported_and_cleared_on_rule_removal` | 注入失败（缺失 DLL）会向 UI 记录简短非技术原因（「缺少 Hook DLL」），完整路径/DLL 错误细节保留在日志；`apply_rule_now` 统计失败；删除规则清除失败标记 |
 | `profile_probe_works_for_socks5_and_http` | 「测试连接」探针走真实 SOCKS5/HTTP 握手；错误密码返回认证失败 |
 | `block_policy_blocks_when_proxy_offline_and_recovers_without_reinject` | 默认 `Block`：代理离线时连接失败、日志记录阻断且无直连回退；同端口重启代理并等待 5s 冷却后下一条连接自动恢复代理，不重新注入 |
 | `direct_policy_falls_back_then_returns_to_proxy_after_recovery` | `Direct`：代理离线时记录回退直连（冷却期内不重复告警）；代理恢复并过冷却后下一条连接自动回到代理并记录恢复 |
@@ -76,7 +76,7 @@ powershell -ExecutionPolicy Bypass -File scripts/screenshot.ps1 -OutFile docs/sc
 powershell -ExecutionPolicy Bypass -File scripts/screenshot.ps1 -OutFile docs/screenshots/proxies.png -NavIndex 2
 ```
 
-可用 `PPROXY_CONFIG_PATH` 指向临时配置来做演示数据，不污染用户真实配置；演示规则请使用本机未运行的 exe 名，避免启动界面时自动注入真实应用。`-NavIndex` 坐标随界面布局更新（五页顺序：进程 0 / 规则 1 / 出口 2 / 日志 3 / 设置 4；侧边栏 `x=0.093`，`y=0.234+0.054*i`）。截图脚本会把窗口置顶、移开光标并触发一次鼠标移动，避免 hover 样式进入截图。
+`pproxy.exe` 启动时会检查管理员令牌并触发 UAC 重新启动，因此运行截图脚本前请先使用**已提权（管理员）终端**，否则非交互式自动化会被 UAC 弹窗打断。可用 `PPROXY_CONFIG_PATH` 指向临时配置来做演示数据，不污染用户真实配置；演示规则请使用本机未运行的 exe 名，避免启动界面时自动注入真实应用。`-NavIndex` 坐标随界面布局更新（五页顺序：进程 0 / 规则 1 / 出口 2 / 日志 3 / 设置 4；侧边栏 `x=0.093`，`y=0.234+0.054*i`）。截图脚本会把窗口置顶、移开光标并触发一次鼠标移动，避免 hover 样式进入截图。
 
 ## 测试纪律
 

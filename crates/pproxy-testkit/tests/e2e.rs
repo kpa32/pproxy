@@ -1430,8 +1430,16 @@ fn injection_failure_is_recorded_reported_and_cleared_on_rule_removal() {
         .get(&pid)
         .unwrap_or_else(|| panic!("missing failure entry: {failures:?}"));
     assert!(
-        message.contains("missing-hook.dll"),
-        "failure message should include the reason: {message}"
+        message.contains("缺少 Hook DLL"),
+        "UI failure message should be concise and non-technical: {message}"
+    );
+    assert!(
+        engine
+            .logs_since(0)
+            .iter()
+            .any(|entry| entry.message.contains("missing-hook.dll")),
+        "technical failure detail should remain in logs: {:?}",
+        engine.logs_since(0)
     );
 
     engine.upsert_rule(&rule_name, &profile_id, true).unwrap();

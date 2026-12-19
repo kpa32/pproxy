@@ -651,6 +651,97 @@ impl EngineInner {
             .language
     }
 
+    /// Short, non-technical message shown in the UI for an injection failure.
+    /// Raw Win32/pipe details stay in the log ring.
+    fn friendly_injection_error(&self, err: &EngineError) -> String {
+        let lang = self.language();
+        let msg = match err {
+            EngineError::Inject(inject_err) => match inject_err {
+                InjectError::OpenProcess(_, 5) => {
+                    if crate::winutil::is_process_elevated() {
+                        t(
+                            lang,
+                            "访问被拒绝（受保护进程，需要更高权限）",
+                            "Access denied (protected process)",
+                        )
+                    } else {
+                        t(
+                            lang,
+                            "权限不足，需要管理员权限",
+                            "Permission denied — administrator rights required",
+                        )
+                    }
+                }
+                InjectError::OpenProcess(_, _) => {
+                    t(lang, "无法打开目标进程", "Could not open target process")
+                }
+                InjectError::LoadLibraryFailed(_) => t(
+                    lang,
+                    "目标进程拒绝加载 Hook DLL（通常受沙箱或安全策略保护）",
+                    "Target refused to load the hook DLL (usually sandboxed)",
+                ),
+                InjectError::DllNotFound(_) => t(
+                    lang,
+                    "缺少 Hook DLL，请重新安装 PProxy",
+                    "Hook DLL is missing — reinstall PProxy",
+                ),
+                InjectError::MissingWow64Helper(_) | InjectError::Wow64Helper(_) => t(
+                    lang,
+                    "缺少或无法启动 32 位注入组件",
+                    "32-bit injection helper is missing or failed",
+                ),
+                InjectError::Timeout => t(lang, "注入超时，请重试", "Injection timed out — retry"),
+                InjectError::ProcessNotFound(_) => t(lang, "进程已退出", "Process has exited"),
+                InjectError::SelfInject => t(
+                    lang,
+                    "不能注入 PProxy 自身",
+                    "Cannot inject into PProxy itself",
+                ),
+                InjectError::Remote(_) | InjectError::Io(_) => t(
+                    lang,
+                    "注入失败，请重试（详情见日志）",
+                    "Injection failed — retry (see Logs)",
+                ),
+            },
+            EngineError::Pipe(_) => t(
+                lang,
+                "Hook 通信失败，请重试",
+                "Hook communication failed — retry",
+            ),
+            EngineError::Resolve(_) => t(
+                lang,
+                "出口地址无效，请检查代理配置",
+                "Invalid egress address — check the proxy profile",
+            ),
+            EngineError::ProcessNotFound(_) => t(lang, "进程已退出", "Process has exited"),
+            other => return other.to_string(),
+        };
+        msg.to_string()
+    }
+
+    /// Technical failure detail goes to the log ring. Automatic sandbox
+    /// refusals are expected: log them once at Info instead of Warn, and the
+    /// retry logic stops immediately so they never repeat.
+    fn log_injection_error(&self, pid: u32, process_name: &str, auto: bool, err: &EngineError) {
+        let sandboxed_skip =
+            auto && matches!(err, EngineError::Inject(InjectError::LoadLibraryFailed(_)));
+        let level = if sandboxed_skip {
+            LogLevel::Info
+        } else if auto {
+            LogLevel::Warn
+        } else {
+            LogLevel::Error
+        };
+        self.push_log_l10n(
+            level,
+            EventCategory::Lifecycle,
+            Some(pid),
+            Some(process_name),
+            || format!("注入失败: {err}"),
+            || format!("Injection failed: {err}"),
+        );
+    }
+
     fn push_log_l10n(
         &self,
         level: LogLevel,
@@ -1057,6 +1148,7 @@ impl EngineInner {
                     .map(|proc_info| proc_info.name.clone())
                     .or_else(|| resolve_process_info(pid).map(|proc_info| proc_info.name))
                     .unwrap_or_else(|| format!("pid-{pid}.exe"));
+                let message = self.friendly_injection_error(err);
                 self.inject_failures
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -1064,7 +1156,7 @@ impl EngineInner {
                         pid,
                         InjectionFailure {
                             process_name,
-                            message: err.to_string(),
+                            message,
                         },
                     );
             }
@@ -1183,13 +1275,20 @@ impl EngineInner {
             Arch::X86 => self.options.hook_dll_x86.as_ref(),
         };
         let dll_path = match override_path {
-            Some(path) => {
-                if !path.is_file() {
-                    return Err(InjectError::DllNotFound(path.display().to_string()).into());
-                }
-                path.clone()
+            Some(path) if !path.is_file() => {
+                let err: EngineError = InjectError::DllNotFound(path.display().to_string()).into();
+                self.log_injection_error(pid, &info.name, auto, &err);
+                return Err(err);
             }
-            None => hook_dll_path(info.arch)?,
+            Some(path) => path.clone(),
+            None => match hook_dll_path(info.arch) {
+                Ok(path) => path,
+                Err(err) => {
+                    let err: EngineError = err.into();
+                    self.log_injection_error(pid, &info.name, auto, &err);
+                    return Err(err);
+                }
+            },
         };
 
         // Idempotent: if the hook DLL is already resident in the target, this
@@ -1201,20 +1300,9 @@ impl EngineInner {
         ) {
             Ok(injection) => injection,
             Err(err) => {
-                let level = if auto {
-                    LogLevel::Warn
-                } else {
-                    LogLevel::Error
-                };
-                self.push_log_l10n(
-                    level,
-                    EventCategory::Lifecycle,
-                    Some(pid),
-                    Some(&info.name),
-                    || format!("注入失败: {err}"),
-                    || format!("Injection failed: {err}"),
-                );
-                return Err(err.into());
+                let err: EngineError = err.into();
+                self.log_injection_error(pid, &info.name, auto, &err);
+                return Err(err);
             }
         };
 
@@ -1649,13 +1737,21 @@ impl EngineInner {
                         err,
                         EngineError::AlreadyInjected(_) | EngineError::Unloading(_)
                     ) {
+                        // A sandbox refusal is deterministic: stop retrying that
+                        // PID immediately instead of burning all retry slots.
+                        let terminal =
+                            matches!(err, EngineError::Inject(InjectError::LoadLibraryFailed(_)));
                         let mut attempts =
                             self.auto_attempts.lock().unwrap_or_else(|e| e.into_inner());
-                        let failures = attempts
-                            .get(&proc_info.pid)
-                            .filter(|attempt| attempt.profile_id == rule.profile_id)
-                            .map(|attempt| attempt.failures.saturating_add(1))
-                            .unwrap_or(1);
+                        let failures = if terminal {
+                            AUTO_MAX_ATTEMPTS
+                        } else {
+                            attempts
+                                .get(&proc_info.pid)
+                                .filter(|attempt| attempt.profile_id == rule.profile_id)
+                                .map(|attempt| attempt.failures.saturating_add(1))
+                                .unwrap_or(1)
+                        };
                         attempts.insert(
                             proc_info.pid,
                             AutoAttempt {
@@ -2102,6 +2198,44 @@ mod tests {
         assert_eq!(later[0].message, "two");
         engine.clear_logs();
         assert!(engine.logs_since(0).is_empty());
+    }
+
+    #[test]
+    fn friendly_failure_messages_hide_technical_details() {
+        let dir = TempDir::new("friendly");
+        let engine = test_engine(&dir);
+        let mut settings = engine.config().settings;
+        settings.language = Language::En;
+        engine.set_settings(settings.clone()).unwrap();
+
+        let sandbox = engine
+            .inner
+            .friendly_injection_error(&EngineError::Inject(InjectError::LoadLibraryFailed(5)));
+        assert!(sandbox.contains("sandboxed"), "got: {sandbox}");
+        assert!(!sandbox.contains("LoadLibraryW") && !sandbox.contains('5'));
+
+        let missing =
+            engine
+                .inner
+                .friendly_injection_error(&EngineError::Inject(InjectError::DllNotFound(
+                    "C:\\missing\\pproxy_hook.dll".into(),
+                )));
+        assert!(missing.contains("Hook DLL"), "got: {missing}");
+        assert!(!missing.contains("pproxy_hook.dll"));
+
+        let denied = engine
+            .inner
+            .friendly_injection_error(&EngineError::Inject(InjectError::OpenProcess(42, 5)));
+        assert!(denied.contains("Access denied") || denied.contains("Permission denied"));
+        assert!(!denied.contains("42"));
+
+        settings.language = Language::ZhCn;
+        engine.set_settings(settings).unwrap();
+        let sandbox_zh = engine
+            .inner
+            .friendly_injection_error(&EngineError::Inject(InjectError::LoadLibraryFailed(5)));
+        assert!(sandbox_zh.contains("沙箱"), "got: {sandbox_zh}");
+        assert!(!sandbox_zh.contains("错误码"));
     }
 
     #[test]

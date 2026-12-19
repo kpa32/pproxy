@@ -699,6 +699,39 @@ impl PProxyApp {
         };
         let open_for_left = open_modal.clone();
         let avatar = self.process_avatar_for(&name, group.path.as_deref(), p);
+        let path_text = match &group.path {
+            Some(path) if failed > 0 && injected > 0 => tf(
+                lang,
+                || format!("{path} · {failed} 个辅助进程已跳过"),
+                || format!("{path} · {failed} helper process(es) skipped"),
+            ),
+            Some(path) if failed > 0 => tf(
+                lang,
+                || format!("{path} · {failed} 个进程无法注入"),
+                || format!("{path} · {failed} process(es) failed injection"),
+            ),
+            Some(path) => path.clone(),
+            None if failed > 0 && injected == 0 => group
+                .processes
+                .iter()
+                .find_map(|proc_info| self.injection_failures.get(&proc_info.pid))
+                .map(|failure| {
+                    tf(
+                        lang,
+                        || format!("无法注入: {failure}"),
+                        || format!("Injection failed: {failure}"),
+                    )
+                })
+                .unwrap_or_else(|| {
+                    t(lang, "点击查看全部实例", "Click to view all instances").to_string()
+                }),
+            None => t(lang, "点击查看全部实例", "Click to view all instances").to_string(),
+        };
+        let path_color = if failed > 0 && injected == 0 {
+            p.danger
+        } else {
+            p.muted_fg
+        };
 
         h_flex()
             .id(ElementId::Name(format!("proc-group-{}", group.key).into()))
@@ -747,12 +780,9 @@ impl PProxyApp {
                             .child(
                                 div()
                                     .text_size(px(11.5))
-                                    .text_color(p.muted_fg)
+                                    .text_color(path_color)
                                     .truncate()
-                                    .child(group.path.clone().unwrap_or_else(|| {
-                                        t(lang, "点击查看全部实例", "Click to view all instances")
-                                            .to_string()
-                                    })),
+                                    .child(path_text),
                             ),
                     )
                     .child(
@@ -808,11 +838,14 @@ impl PProxyApp {
                     && self.injection_failures.contains_key(&proc_info.pid)
             })
             .count();
+        let has_injected = injected > 0;
         let egress = self.egress_label(&group.name, lang);
         let subtitle = tf(
             lang,
             || {
-                let failed_part = if failed > 0 {
+                let failed_part = if failed > 0 && has_injected {
+                    format!(" · {failed} 个辅助进程已跳过")
+                } else if failed > 0 {
                     format!(" · 无法注入 {failed}")
                 } else {
                     String::new()
@@ -823,7 +856,9 @@ impl PProxyApp {
             },
             || {
                 let word = if total == 1 { "instance" } else { "instances" };
-                let failed_part = if failed > 0 {
+                let failed_part = if failed > 0 && has_injected {
+                    format!(" · {failed} helper process(es) skipped")
+                } else if failed > 0 {
                     format!(" · {failed} failed injection")
                 } else {
                     String::new()
@@ -847,6 +882,7 @@ impl PProxyApp {
         let mut live_pids: Vec<u32> = Vec::new();
         let mut idle_pids: Vec<u32> = Vec::new();
         let mut injected_pids: Vec<u32> = Vec::new();
+        let mut skipped_pids: Vec<u32> = Vec::new();
         let mut any_injecting = false;
         let mut any_unloading = false;
         for proc_info in &group.processes {
@@ -862,16 +898,24 @@ impl PProxyApp {
             if session.is_some() {
                 injected_pids.push(pid);
             }
-            if is_live {
-                live_pids.push(pid);
-            } else {
-                idle_pids.push(pid);
-            }
             let failure = if session.is_none() {
                 self.injection_failures.get(&pid).cloned()
             } else {
                 None
             };
+            // Once the main process (or any sibling) is injected, failures on
+            // remaining instances are almost always sandboxed helper processes
+            // that do not handle networking. Collapse them into a single
+            // neutral "skipped" notice instead of a red wall with retries.
+            if has_injected && failure.is_some() {
+                skipped_pids.push(pid);
+                continue;
+            }
+            if is_live {
+                live_pids.push(pid);
+            } else {
+                idle_pids.push(pid);
+            }
             let status = status_chip(state.as_ref(), failure.as_deref(), lang, p);
             let action = self.process_action_button(pid, &group.name, "group", lang, p, cx);
             let path_text = match &failure {
@@ -938,6 +982,71 @@ impl PProxyApp {
                             .flex()
                             .justify_end()
                             .child(action),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        if has_injected && !skipped_pids.is_empty() {
+            let skipped_count = skipped_pids.len();
+            let pid_list = skipped_pids
+                .iter()
+                .map(|pid| pid.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            instance_rows.push(
+                v_flex()
+                    .w_full()
+                    .gap(px(3.))
+                    .px(px(12.))
+                    .py(px(10.))
+                    .rounded(px(8.))
+                    .bg(p.muted)
+                    .border_1()
+                    .border_color(p.border)
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                Icon::new(IconName::Info)
+                                    .with_size(px(14.))
+                                    .text_color(p.muted_fg),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.fg)
+                                    .child(tf(
+                                        lang,
+                                        || {
+                                            format!(
+                                                "{skipped_count} 个辅助进程受沙箱/安全策略保护，已跳过"
+                                            )
+                                        },
+                                        || {
+                                            format!(
+                                                "{skipped_count} helper process(es) skipped (sandbox/security protected)"
+                                            )
+                                        },
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div().text_size(px(11.)).text_color(p.muted_fg).child(t(
+                            lang,
+                            "这些辅助进程不直接处理联网（如浏览器由主进程联网），无需注入也不会重试；技术细节见日志。",
+                            "These helper processes do not handle networking (browsers route through the main process), so they are not injected or retried; see Logs for details.",
+                        )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_family(p.mono_font.clone())
+                            .text_color(p.muted_fg)
+                            .truncate()
+                            .child(format!("PID {pid_list}")),
                     )
                     .into_any_element(),
             );

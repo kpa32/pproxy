@@ -564,6 +564,7 @@ impl PProxyApp {
             move || engine.inject_process(pid, &profile_id),
             move |app, result, window, cx| {
                 app.injecting.remove(&pid);
+                app.tick(cx);
                 let lang = app.lang();
                 match result {
                     Ok(()) => window.push_notification(
@@ -574,16 +575,25 @@ impl PProxyApp {
                         )),
                         cx,
                     ),
-                    Err(err) => window.push_notification(
-                        Notification::error(tf(
-                            lang,
-                            || format!("注入失败: {err}"),
-                            || format!("Injection failed: {err}"),
-                        )),
-                        cx,
-                    ),
+                    Err(_) => {
+                        let reason =
+                            app.injection_failures
+                                .get(&pid)
+                                .cloned()
+                                .unwrap_or_else(|| {
+                                    t(lang, "注入失败，详情见日志", "Injection failed; see Logs")
+                                        .to_string()
+                                });
+                        window.push_notification(
+                            Notification::error(tf(
+                                lang,
+                                || format!("无法注入 {process_name}: {reason}"),
+                                || format!("Could not inject {process_name}: {reason}"),
+                            )),
+                            cx,
+                        );
+                    }
                 }
-                app.tick(cx);
             },
         );
     }
@@ -676,21 +686,22 @@ impl PProxyApp {
             cx,
             move || {
                 let mut ok = 0usize;
-                let mut errors = Vec::new();
+                let mut failed_pids = Vec::new();
                 for pid in task_pids {
                     match engine.inject_process(pid, &profile_id) {
                         Ok(()) => ok += 1,
-                        Err(err) => errors.push(err.to_string()),
+                        Err(_) => failed_pids.push(pid),
                     }
                 }
-                (ok, errors)
+                (ok, failed_pids)
             },
-            move |app, (ok, errors), window, cx| {
+            move |app, (ok, failed_pids), window, cx| {
                 for pid in &cleanup_pids {
                     app.injecting.remove(pid);
                 }
+                app.tick(cx);
                 let lang = app.lang();
-                if errors.is_empty() {
+                if failed_pids.is_empty() {
                     window.push_notification(
                         Notification::success(tf(
                             lang,
@@ -708,37 +719,41 @@ impl PProxyApp {
                         cx,
                     );
                 } else if ok == 0 {
+                    let reason = failed_pids
+                        .iter()
+                        .find_map(|pid| app.injection_failures.get(pid).cloned())
+                        .unwrap_or_else(|| {
+                            t(lang, "注入失败，详情见日志", "Injection failed; see Logs")
+                                .to_string()
+                        });
                     window.push_notification(
                         Notification::error(tf(
                             lang,
-                            || format!("注入失败: {}", errors[0]),
-                            || format!("Injection failed: {}", errors[0]),
+                            || format!("无法注入 {process_name}: {reason}"),
+                            || format!("Could not inject {process_name}: {reason}"),
                         )),
                         cx,
                     );
                 } else {
                     window.push_notification(
-                        Notification::warning(tf(
+                        Notification::info(tf(
                             lang,
                             || {
                                 format!(
-                                    "已接入 {ok} 个进程，另有 {} 个失败: {}",
-                                    errors.len(),
-                                    errors[0]
+                                    "已接入 {ok} 个进程，另有 {} 个受保护辅助进程已跳过",
+                                    failed_pids.len()
                                 )
                             },
                             || {
                                 format!(
-                                    "Proxied {ok} instance(s); {} failed: {}",
-                                    errors.len(),
-                                    errors[0]
+                                    "Proxied {ok} instance(s); {} protected helper process(es) skipped",
+                                    failed_pids.len()
                                 )
                             },
                         )),
                         cx,
                     );
                 }
-                app.tick(cx);
             },
         );
     }
@@ -1692,25 +1707,25 @@ impl PProxyApp {
         let changed = outcome.activated + outcome.updated;
         if changed > 0 {
             let notification = if outcome.failed > 0 {
-                Notification::warning(tf(
+                Notification::success(tf(
                     lang,
                     || match &process_name {
                         Some(name) => format!(
-                            "已为 {changed} 个运行中的 {name} 进程开启代理，另有 {} 个无法注入（可能受沙箱或权限限制）",
+                            "已为 {changed} 个运行中的 {name} 进程开启代理（另有 {} 个辅助进程已跳过）",
                             outcome.failed
                         ),
                         None => format!(
-                            "已为 {changed} 个运行中的进程开启代理，另有 {} 个无法注入（可能受沙箱或权限限制）",
+                            "已为 {changed} 个运行中的进程开启代理（另有 {} 个辅助进程已跳过）",
                             outcome.failed
                         ),
                     },
                     || match &process_name {
                         Some(name) => format!(
-                            "Proxying {changed} running {name} process(es); {} could not be injected (sandbox or permissions)",
+                            "Proxying {changed} running {name} process(es) ({} helper process(es) skipped)",
                             outcome.failed
                         ),
                         None => format!(
-                            "Proxying {changed} running process(es); {} could not be injected (sandbox or permissions)",
+                            "Proxying {changed} running process(es) ({} helper process(es) skipped)",
                             outcome.failed
                         ),
                     },

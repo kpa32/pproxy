@@ -209,10 +209,15 @@ impl PProxyApp {
                 };
 
                 let subtitle: String = match first_path {
-                    Some(path) if failed > 0 => tf(
+                    Some(path) if failed > 0 && injected == 0 && live == 0 => tf(
                         lang,
                         || format!("{path} · {failed} 个进程无法注入"),
                         || format!("{path} · {failed} process(es) failed injection"),
+                    ),
+                    Some(path) if failed > 0 => tf(
+                        lang,
+                        || format!("{path} · {failed} 个辅助进程已跳过"),
+                        || format!("{path} · {failed} helper process(es) skipped"),
                     ),
                     Some(path) => path,
                     None if rule.auto_inject => t(

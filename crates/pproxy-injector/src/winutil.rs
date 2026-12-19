@@ -11,6 +11,40 @@ pub fn from_wide_slice(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..end])
 }
 
+/// True when the current process token is elevated (UAC-approved administrator).
+#[cfg(windows)]
+pub fn is_process_elevated() -> bool {
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let mut token = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return false;
+    }
+    let mut elevation: TOKEN_ELEVATION = unsafe { std::mem::zeroed() };
+    let mut returned = 0u32;
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            &mut elevation as *mut TOKEN_ELEVATION as *mut c_void,
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut returned,
+        )
+    } != 0;
+    unsafe { CloseHandle(token) };
+    ok && elevation.TokenIsElevated != 0
+}
+
+#[cfg(not(windows))]
+pub fn is_process_elevated() -> bool {
+    false
+}
+
 /// Format the last Win32 error as `api failed: code (message)`.
 pub fn win_error(api: &str, code: u32) -> String {
     let message = std::io::Error::from_raw_os_error(code as i32).to_string();

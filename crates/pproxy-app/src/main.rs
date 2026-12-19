@@ -24,6 +24,104 @@ use pproxy_injector::{Engine, EngineOptions};
 
 use crate::app::PProxyApp;
 
+/// Windows elevation helpers. PProxy needs an administrator token to inject
+/// into elevated targets (games/launchers/tools). GPUI embeds an `asInvoker`
+/// manifest, so instead of embedding a conflicting `requireAdministrator`
+/// manifest we check the token at startup and immediately relaunch through
+/// `ShellExecuteW("runas")`, which shows the standard Windows UAC prompt.
+#[cfg(windows)]
+mod elevation {
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        MB_ICONWARNING, MB_OK, MessageBoxW, SW_SHOWNORMAL,
+    };
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// True when the current process token is elevated (UAC-approved admin).
+    pub fn is_elevated() -> bool {
+        let mut token: HANDLE = std::ptr::null_mut();
+        let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } != 0;
+        if !opened {
+            return false;
+        }
+        let mut elevation: TOKEN_ELEVATION = unsafe { std::mem::zeroed() };
+        let mut returned = 0u32;
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TokenElevation,
+                &mut elevation as *mut TOKEN_ELEVATION as *mut c_void,
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut returned,
+            )
+        } != 0;
+        unsafe { CloseHandle(token) };
+        ok && elevation.TokenIsElevated != 0
+    }
+
+    /// Ask Windows to start an elevated copy of this executable (UAC prompt).
+    pub fn relaunch_elevated() -> bool {
+        let Ok(exe) = std::env::current_exe() else {
+            return false;
+        };
+        let exe_w = wide(&exe.to_string_lossy());
+        let verb_w = wide("runas");
+        let result = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb_w.as_ptr(),
+                exe_w.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        result as usize > 32
+    }
+
+    /// Explain why the app is exiting when the UAC prompt is cancelled or fails.
+    pub fn show_elevation_required() {
+        let title = wide("PProxy");
+        let text = wide(
+            "PProxy 需要管理员权限才能注入目标进程。\n\nPProxy requires administrator privileges to run.",
+        );
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                text.as_ptr(),
+                title.as_ptr(),
+                MB_OK | MB_ICONWARNING,
+            );
+        }
+    }
+}
+
+/// Ensure the app is running with administrator privileges; otherwise trigger
+/// UAC immediately and exit this unelevated instance.
+fn ensure_elevated() {
+    #[cfg(windows)]
+    {
+        if elevation::is_elevated() {
+            return;
+        }
+        if elevation::relaunch_elevated() {
+            std::process::exit(0);
+        }
+        // User cancelled UAC or elevation failed: do not run without admin.
+        elevation::show_elevation_required();
+        std::process::exit(1);
+    }
+}
+
 /// Resolve the config file path: `PPROXY_CONFIG_PATH` wins, then a portable
 /// marker (`portable.txt` next to the executable) keeps config beside the exe,
 /// otherwise the per-user `~/.pproxy/config.json` is used.
@@ -63,6 +161,7 @@ fn window_sizes_for_display(visible: Option<(f32, f32)>) -> ((f32, f32), (f32, f
 }
 
 fn main() {
+    ensure_elevated();
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .with_quit_mode(QuitMode::LastWindowClosed)
