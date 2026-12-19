@@ -125,6 +125,8 @@ pub struct PProxyApp {
     pub process_group_modal: Option<String>,
     pub sessions: Vec<SessionInfo>,
     pub injecting: HashSet<u32>,
+    /// PIDs with an unload request currently running on a background task.
+    pub unloading: HashSet<u32>,
     pub process_search: Entity<InputState>,
     pub filter_proxied: bool,
     pub logs: LogsState,
@@ -246,6 +248,7 @@ impl PProxyApp {
             process_group_modal: None,
             sessions,
             injecting: HashSet::new(),
+            unloading: HashSet::new(),
             process_search,
             filter_proxied: false,
             logs: LogsState {
@@ -751,6 +754,231 @@ impl PProxyApp {
                                     "Paused {ok} instance(s); {} failed: {}",
                                     errors.len(),
                                     errors[0]
+                                )
+                            },
+                        )),
+                        cx,
+                    );
+                }
+                app.tick(cx);
+            },
+        );
+    }
+
+    /// Safely unload the hook DLL from one process.
+    pub fn unload_process(
+        &mut self,
+        pid: u32,
+        process_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.unloading.contains(&pid) || self.injecting.contains(&pid) {
+            return;
+        }
+        self.unloading.insert(pid);
+        cx.notify();
+        let engine = self.engine.clone();
+        self.run_blocking(
+            window,
+            cx,
+            move || engine.unload_process(pid),
+            move |app, result, window, cx| {
+                app.unloading.remove(&pid);
+                let lang = app.lang();
+                match result {
+                    Ok(()) => window.push_notification(
+                        Notification::success(tf(
+                            lang,
+                            || {
+                                format!(
+                                    "已从 {process_name} (PID {pid}) 卸载 Hook，进程恢复原生网络行为"
+                                )
+                            },
+                            || {
+                                format!(
+                                    "Hook unloaded from {process_name} (PID {pid}); native networking restored"
+                                )
+                            },
+                        )),
+                        cx,
+                    ),
+                    Err(err) => window.push_notification(
+                        Notification::error(tf(
+                            lang,
+                            || format!("卸载 Hook 失败: {err}"),
+                            || format!("Failed to unload hook: {err}"),
+                        )),
+                        cx,
+                    ),
+                }
+                app.tick(cx);
+            },
+        );
+    }
+
+    /// Unload the hook DLL from every listed instance of one executable.
+    pub fn unload_group(
+        &mut self,
+        pids: Vec<u32>,
+        process_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pids: Vec<u32> = pids
+            .into_iter()
+            .filter(|pid| !self.unloading.contains(pid) && !self.injecting.contains(pid))
+            .collect();
+        if pids.is_empty() {
+            return;
+        }
+        for pid in &pids {
+            self.unloading.insert(*pid);
+        }
+        cx.notify();
+        let engine = self.engine.clone();
+        let task_pids = pids.clone();
+        let cleanup_pids = pids;
+        self.run_blocking(
+            window,
+            cx,
+            move || {
+                let mut ok = 0usize;
+                let mut errors = Vec::new();
+                for pid in task_pids {
+                    match engine.unload_process(pid) {
+                        Ok(()) => ok += 1,
+                        Err(err) => errors.push(err.to_string()),
+                    }
+                }
+                (ok, errors)
+            },
+            move |app, (ok, errors), window, cx| {
+                for pid in &cleanup_pids {
+                    app.unloading.remove(pid);
+                }
+                let lang = app.lang();
+                if errors.is_empty() {
+                    window.push_notification(
+                        Notification::success(tf(
+                            lang,
+                            || {
+                                format!(
+                                    "已卸载 {process_name} 的 {ok} 个进程 Hook，恢复原生网络行为"
+                                )
+                            },
+                            || {
+                                format!(
+                                    "Unloaded hook from {ok} {process_name} process(es); native networking restored"
+                                )
+                            },
+                        )),
+                        cx,
+                    );
+                } else if ok == 0 {
+                    window.push_notification(
+                        Notification::error(tf(
+                            lang,
+                            || format!("卸载 Hook 失败: {}", errors[0]),
+                            || format!("Failed to unload hook: {}", errors[0]),
+                        )),
+                        cx,
+                    );
+                } else {
+                    window.push_notification(
+                        Notification::warning(tf(
+                            lang,
+                            || {
+                                format!(
+                                    "已卸载 {ok} 个进程 Hook，另有 {} 个失败: {}",
+                                    errors.len(),
+                                    errors[0]
+                                )
+                            },
+                            || {
+                                format!(
+                                    "Unloaded {ok} hook(s); {} failed: {}",
+                                    errors.len(),
+                                    errors[0]
+                                )
+                            },
+                        )),
+                        cx,
+                    );
+                }
+                app.tick(cx);
+            },
+        );
+    }
+
+    /// Safely unload every injected hook DLL tracked by the engine.
+    pub fn unload_all_async(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pids: Vec<u32> = self
+            .sessions
+            .iter()
+            .map(|session| session.pid)
+            .filter(|pid| !self.unloading.contains(pid))
+            .collect();
+        if pids.is_empty() {
+            return;
+        }
+        for pid in &pids {
+            self.unloading.insert(*pid);
+        }
+        cx.notify();
+        let engine = self.engine.clone();
+        let cleanup_pids = pids;
+        self.run_blocking(
+            window,
+            cx,
+            move || engine.unload_all(),
+            move |app, outcome, window, cx| {
+                for pid in &cleanup_pids {
+                    app.unloading.remove(pid);
+                }
+                let lang = app.lang();
+                if outcome.failed == 0 && outcome.unloaded > 0 {
+                    window.push_notification(
+                        Notification::success(tf(
+                            lang,
+                            || {
+                                format!(
+                                    "已卸载 {} 个进程的 Hook，目标恢复原生网络行为",
+                                    outcome.unloaded
+                                )
+                            },
+                            || {
+                                format!(
+                                    "Unloaded hooks from {} process(es); native networking restored",
+                                    outcome.unloaded
+                                )
+                            },
+                        )),
+                        cx,
+                    );
+                } else if outcome.unloaded == 0 && outcome.failed > 0 {
+                    window.push_notification(
+                        Notification::error(tf(
+                            lang,
+                            || format!("卸载 Hook 失败: {} 个进程未能卸载", outcome.failed),
+                            || format!("Failed to unload hooks from {} process(es)", outcome.failed),
+                        )),
+                        cx,
+                    );
+                } else if outcome.failed > 0 {
+                    window.push_notification(
+                        Notification::warning(tf(
+                            lang,
+                            || {
+                                format!(
+                                    "已卸载 {} 个进程的 Hook，另有 {} 个失败",
+                                    outcome.unloaded, outcome.failed
+                                )
+                            },
+                            || {
+                                format!(
+                                    "Unloaded {} hook(s); {} failed",
+                                    outcome.unloaded, outcome.failed
                                 )
                             },
                         )),

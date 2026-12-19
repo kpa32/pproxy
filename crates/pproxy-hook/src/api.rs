@@ -210,3 +210,22 @@ pub fn install_hooks() -> Result<(), String> {
         .map_err(|status| format!("启用 hooks 失败: {status:?}"))?;
     Ok(())
 }
+
+/// Restore all original WinSock/DNS prologues (all hooks are disabled while
+/// MinHook freezes the other threads and relocates their instruction pointers).
+pub fn disable_hooks() -> Result<(), String> {
+    unsafe { MinHook::disable_all_hooks() }
+        .map_err(|status| format!("还原原始 API 失败: {status:?}"))
+}
+
+/// Re-enable hooks after an aborted unload.
+pub fn enable_hooks() -> Result<(), String> {
+    unsafe { MinHook::enable_all_hooks() }
+        .map_err(|status| format!("重新启用 hooks 失败: {status:?}"))
+}
+
+/// Free MinHook's trampolines and bookkeeping. Must only be called after
+/// `disable_hooks()` succeeded and no thread can be inside a detour.
+pub fn uninitialize_hooks() {
+    MinHook::uninitialize();
+}

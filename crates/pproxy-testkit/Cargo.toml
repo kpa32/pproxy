@@ -12,6 +12,7 @@ path = "src/bin/test_target.rs"
 [dependencies]
 base64.workspace = true
 pproxy-core = { path = "../pproxy-core" }
+windows-sys = { workspace = true, features = ["Win32_Networking_WinSock"] }
 
 [dev-dependencies]
 pproxy-injector = { path = "../pproxy-injector" }

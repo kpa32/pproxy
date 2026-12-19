@@ -722,6 +722,7 @@ pub unsafe extern "system" fn connect_detour(
     name: *const SOCKADDR,
     namelen: i32,
 ) -> i32 {
+    let _detour = crate::state::DetourGuard::enter();
     let Some(originals) = sys::originals() else {
         return SOCKET_ERROR;
     };
@@ -755,6 +756,7 @@ pub unsafe extern "system" fn wsa_connect_detour(
     lpsqos: *const QOS,
     lpgqos: *const QOS,
 ) -> i32 {
+    let _detour = crate::state::DetourGuard::enter();
     let Some(originals) = sys::originals() else {
         return SOCKET_ERROR;
     };
@@ -794,6 +796,7 @@ pub unsafe extern "system" fn wsa_connect_by_name_w_detour(
     timeout: *const windows_sys::Win32::Networking::WinSock::TIMEVAL,
     reserved: *const OVERLAPPED,
 ) -> i32 {
+    let _detour = crate::state::DetourGuard::enter();
     let Some(originals) = sys::originals() else {
         return 0;
     };
@@ -862,6 +865,7 @@ pub unsafe extern "system" fn wsa_connect_by_name_a_detour(
     timeout: *const windows_sys::Win32::Networking::WinSock::TIMEVAL,
     reserved: *const OVERLAPPED,
 ) -> i32 {
+    let _detour = crate::state::DetourGuard::enter();
     let Some(originals) = sys::originals() else {
         return 0;
     };
@@ -928,6 +932,7 @@ pub unsafe extern "system" fn wsa_connect_by_list_detour(
     timeout: *const windows_sys::Win32::Networking::WinSock::TIMEVAL,
     reserved: *const OVERLAPPED,
 ) -> i32 {
+    let _detour = crate::state::DetourGuard::enter();
     let Some(originals) = sys::originals() else {
         return 0;
     };
@@ -1000,6 +1005,7 @@ pub unsafe extern "system" fn connect_ex_detour(
     bytes_sent: *mut u32,
     overlapped: *mut OVERLAPPED,
 ) -> i32 {
+    let _detour = crate::state::DetourGuard::enter();
     let Some(originals) = sys::originals() else {
         return 0;
     };
@@ -1064,6 +1070,7 @@ pub unsafe extern "system" fn connect_ex_detour(
 }
 
 pub unsafe extern "system" fn ioctlsocket_detour(s: SOCKET, cmd: i32, argp: *mut u32) -> i32 {
+    let _detour = crate::state::DetourGuard::enter();
     let Some(originals) = sys::originals() else {
         return SOCKET_ERROR;
     };
@@ -1079,6 +1086,7 @@ pub unsafe extern "system" fn wsa_event_select_detour(
     event: WSAEVENT,
     network_events: i32,
 ) -> i32 {
+    let _detour = crate::state::DetourGuard::enter();
     let Some(originals) = sys::originals() else {
         return SOCKET_ERROR;
     };

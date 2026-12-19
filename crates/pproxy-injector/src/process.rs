@@ -295,6 +295,31 @@ pub fn module_base(pid: u32, module_name: &str) -> Option<usize> {
     None
 }
 
+/// Base address of the PProxy hook DLL if it is loaded in `pid`. Accepts both
+/// the release names (`pproxy_hook_x64/x86.dll`) and the plain cargo output
+/// (`pproxy_hook.dll`).
+pub fn hook_module_base(pid: u32) -> Option<usize> {
+    let snapshot =
+        unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid) };
+    if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
+        return None;
+    }
+    let snapshot = OwnedHandle(snapshot);
+    let mut entry = MODULEENTRY32W {
+        dwSize: std::mem::size_of::<MODULEENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut ok = unsafe { Module32FirstW(snapshot.0, &mut entry) };
+    while ok != 0 {
+        let name = from_wide_slice(&entry.szModule).to_ascii_lowercase();
+        if name.starts_with("pproxy_hook") && name.ends_with(".dll") {
+            return Some(entry.modBaseAddr as usize);
+        }
+        ok = unsafe { Module32NextW(snapshot.0, &mut entry) };
+    }
+    None
+}
+
 /// Current process id.
 pub fn current_pid() -> u32 {
     unsafe { GetCurrentProcessId() }

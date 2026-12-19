@@ -72,7 +72,7 @@ static SESSIONS: LazyLock<Mutex<HashMap<SOCKET, Arc<UdpSession>>>> =
 pub fn shutdown_all() {
     let sessions: Vec<Arc<UdpSession>> = {
         let mut map = SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
-        map.drain().map(|(_, s)| s).collect()
+        std::mem::take(&mut *map).into_values().collect()
     };
     drop(sessions);
 }
@@ -748,6 +748,7 @@ pub unsafe extern "system" fn sendto_detour(
     to: *const SOCKADDR,
     tolen: i32,
 ) -> i32 {
+    let _detour = crate::state::DetourGuard::enter();
     let Some(originals) = sys::originals() else {
         return SOCKET_ERROR;
     };
@@ -852,6 +853,7 @@ pub unsafe extern "system" fn sendto_detour(
 }
 
 pub unsafe extern "system" fn send_detour(s: SOCKET, buf: *const u8, len: i32, flags: i32) -> i32 {
+    let _detour = crate::state::DetourGuard::enter();
     let Some(originals) = sys::originals() else {
         return SOCKET_ERROR;
     };
@@ -891,6 +893,7 @@ pub unsafe extern "system" fn recvfrom_detour(
     from: *mut SOCKADDR,
     fromlen: *mut i32,
 ) -> i32 {
+    let _detour = crate::state::DetourGuard::enter();
     let Some(originals) = sys::originals() else {
         return SOCKET_ERROR;
     };
@@ -913,6 +916,7 @@ pub unsafe extern "system" fn recvfrom_detour(
 }
 
 pub unsafe extern "system" fn recv_detour(s: SOCKET, buf: *mut u8, len: i32, flags: i32) -> i32 {
+    let _detour = crate::state::DetourGuard::enter();
     let Some(originals) = sys::originals() else {
         return SOCKET_ERROR;
     };
@@ -953,6 +957,7 @@ pub unsafe extern "system" fn wsasendto_detour(
     overlapped: *mut OVERLAPPED,
     completion: LPWSAOVERLAPPED_COMPLETION_ROUTINE,
 ) -> i32 {
+    let _detour = crate::state::DetourGuard::enter();
     let Some(originals) = sys::originals() else {
         return SOCKET_ERROR;
     };
@@ -1108,6 +1113,7 @@ pub unsafe extern "system" fn wsasend_detour(
     overlapped: *mut OVERLAPPED,
     completion: LPWSAOVERLAPPED_COMPLETION_ROUTINE,
 ) -> i32 {
+    let _detour = crate::state::DetourGuard::enter();
     let Some(originals) = sys::originals() else {
         return SOCKET_ERROR;
     };
@@ -1166,6 +1172,7 @@ pub unsafe extern "system" fn wsarecvfrom_detour(
     overlapped: *mut OVERLAPPED,
     completion: LPWSAOVERLAPPED_COMPLETION_ROUTINE,
 ) -> i32 {
+    let _detour = crate::state::DetourGuard::enter();
     let Some(originals) = sys::originals() else {
         return SOCKET_ERROR;
     };
@@ -1225,6 +1232,7 @@ pub unsafe extern "system" fn wsarecv_detour(
     overlapped: *mut OVERLAPPED,
     completion: LPWSAOVERLAPPED_COMPLETION_ROUTINE,
 ) -> i32 {
+    let _detour = crate::state::DetourGuard::enter();
     let Some(originals) = sys::originals() else {
         return SOCKET_ERROR;
     };
@@ -1292,6 +1300,7 @@ pub unsafe extern "system" fn select_detour(
     exceptfds: *mut FD_SET,
     timeout: *const TIMEVAL,
 ) -> i32 {
+    let _detour = crate::state::DetourGuard::enter();
     let Some(originals) = sys::originals() else {
         return SOCKET_ERROR;
     };
@@ -1368,6 +1377,7 @@ pub unsafe extern "system" fn wsapoll_detour(
     fds: u32,
     timeout: i32,
 ) -> i32 {
+    let _detour = crate::state::DetourGuard::enter();
     let Some(originals) = sys::originals() else {
         return SOCKET_ERROR;
     };
@@ -1430,6 +1440,7 @@ pub unsafe extern "system" fn wsapoll_detour(
 }
 
 pub unsafe extern "system" fn closesocket_detour(s: SOCKET) -> i32 {
+    let _detour = crate::state::DetourGuard::enter();
     let Some(originals) = sys::originals() else {
         return SOCKET_ERROR;
     };

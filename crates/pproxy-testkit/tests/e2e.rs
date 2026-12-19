@@ -10,7 +10,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use pproxy_core::{ProxyFailurePolicy, ProxyProfile, ProxyProtocol};
-use pproxy_injector::process::{Arch, module_base, process_info};
+use pproxy_injector::process::{Arch, hook_module_base, module_base, process_info};
 use pproxy_injector::{Engine, EngineOptions, SessionState};
 use pproxy_testkit::harness::{
     TargetProcess, TempDir, hook_dll_path_for_tests, local_lan_ipv4, wait_until,
@@ -484,7 +484,7 @@ fn engine_reattaches_to_resident_hook_after_restart() {
 /// helper, injects the x86 hook DLL, proxies traffic, disables/enables via the
 /// resident hook without unloading it.
 #[test]
-fn wow64_x86_target_injects_proxies_and_toggles_without_unload() {
+fn wow64_x86_target_injects_proxies_toggles_and_unloads() {
     let dir = TempDir::new("wow64");
     let mock = MockProxy::start(MockConfig::default()).unwrap();
     let engine = Engine::new(EngineOptions {
@@ -510,6 +510,8 @@ fn wow64_x86_target_injects_proxies_and_toggles_without_unload() {
             "9002",
             "wow64-third.invalid",
             "9003",
+            "wow64-fourth.invalid",
+            "9004",
         ],
     )
     .unwrap();
@@ -561,6 +563,22 @@ fn wow64_x86_target_injects_proxies_and_toggles_without_unload() {
     assert!(
         result3.starts_with("RESULT3 OK"),
         "unexpected result3: {result3}\nlogs:\n{:#?}",
+        engine.logs_since(0)
+    );
+    target.expect_line(READY_TIMEOUT, "READY").unwrap();
+
+    // 32-bit hook DLL must unload safely as well.
+    engine.unload_process(target.pid()).unwrap();
+    assert!(
+        hook_module_base(target.pid()).is_none(),
+        "x86 hook DLL must be unmapped after unload"
+    );
+    assert!(engine.session(target.pid()).is_none());
+    target.send_line("go").unwrap();
+    let result4 = target.next_line(RESULT_TIMEOUT).unwrap();
+    assert!(
+        result4.starts_with("RESULT4 FAIL"),
+        "expected failure after x86 unload, got: {result4}\nlogs:\n{:#?}",
         engine.logs_since(0)
     );
     let status = target.wait_exit(Duration::from_secs(5)).unwrap();
@@ -1034,6 +1052,399 @@ fn apply_rules_now_respects_auto_inject_switches() {
         .collect();
     assert!(connects.contains(&"switch-a.invalid:9001".to_string()));
     assert!(connects.contains(&"switch-b.invalid:9002".to_string()));
+}
+
+#[test]
+fn unload_restores_target_and_supports_repeated_inject_unload_cycles() {
+    let dir = TempDir::new("unload-cycle");
+    let mock = MockProxy::start(MockConfig::default()).unwrap();
+    let engine = engine_with(&dir, false);
+    let profile_id = add_socks5(&engine, &mock, "", "");
+
+    let copied = dir
+        .0
+        .join(format!("pproxy-unload-{}.exe", std::process::id()));
+    std::fs::copy(target_exe(), &copied).unwrap();
+    let mut target = TargetProcess::spawn(
+        &copied,
+        &[
+            "multi",
+            "tcp",
+            "cycle-1.invalid",
+            "9001",
+            "cycle-2.invalid",
+            "9002",
+            "cycle-3.invalid",
+            "9003",
+            "cycle-4.invalid",
+            "9004",
+            "cycle-5.invalid",
+            "9005",
+            "cycle-6.invalid",
+            "9006",
+        ],
+    )
+    .unwrap();
+    target.expect_line(READY_TIMEOUT, "READY").unwrap();
+    let pid = target.pid();
+
+    // Cycle 1: inject → proxy → unload while active → direct failure.
+    engine.inject_process(pid, &profile_id).unwrap();
+    wait_active(&engine, pid).unwrap();
+    assert!(hook_module_base(pid).is_some());
+    target.send_line("go").unwrap();
+    let result = target.next_line(RESULT_TIMEOUT).unwrap();
+    assert!(result.starts_with("RESULT1 OK"), "result: {result}");
+    target.expect_line(READY_TIMEOUT, "READY").unwrap();
+
+    if let Err(err) = engine.unload_process(pid) {
+        panic!("unload failed: {err}\nlogs:\n{:#?}", engine.logs_since(0));
+    }
+    assert!(
+        hook_module_base(pid).is_none(),
+        "hook DLL must be unmapped after unload"
+    );
+    assert!(engine.session(pid).is_none(), "session must be removed");
+    // Double cleanup must be idempotent.
+    engine.unload_process(pid).unwrap();
+    assert!(process_info(pid).is_some(), "target must remain alive");
+    target.send_line("go").unwrap();
+    let result = target.next_line(RESULT_TIMEOUT).unwrap();
+    assert!(
+        result.starts_with("RESULT2 FAIL"),
+        "after unload the request must bypass the hook and fail locally: {result}"
+    );
+    target.expect_line(READY_TIMEOUT, "READY").unwrap();
+
+    // Cycle 2: re-inject the same process → proxy → pause → unload.
+    engine.inject_process(pid, &profile_id).unwrap();
+    wait_active(&engine, pid).unwrap();
+    assert!(hook_module_base(pid).is_some());
+    target.send_line("go").unwrap();
+    let result = target.next_line(RESULT_TIMEOUT).unwrap();
+    assert!(
+        result.starts_with("RESULT3 OK"),
+        "re-injected hook should proxy again: {result}\nlogs:\n{:#?}",
+        engine.logs_since(0)
+    );
+    target.expect_line(READY_TIMEOUT, "READY").unwrap();
+
+    engine.stop_process(pid).unwrap();
+    assert_eq!(
+        engine.session(pid).map(|s| s.state),
+        Some(SessionState::Disabled)
+    );
+    engine.unload_process(pid).unwrap();
+    assert!(
+        hook_module_base(pid).is_none(),
+        "paused hook must unload cleanly too"
+    );
+    assert!(engine.session(pid).is_none());
+    target.send_line("go").unwrap();
+    let result = target.next_line(RESULT_TIMEOUT).unwrap();
+    assert!(
+        result.starts_with("RESULT4 FAIL"),
+        "unloaded paused hook must leave target direct: {result}"
+    );
+    target.expect_line(READY_TIMEOUT, "READY").unwrap();
+
+    // Cycle 3: inject again → proxy → unload while active one more time.
+    engine.inject_process(pid, &profile_id).unwrap();
+    wait_active(&engine, pid).unwrap();
+    target.send_line("go").unwrap();
+    let result = target.next_line(RESULT_TIMEOUT).unwrap();
+    assert!(
+        result.starts_with("RESULT5 OK"),
+        "third injection should proxy again: {result}\nlogs:\n{:#?}",
+        engine.logs_since(0)
+    );
+    target.expect_line(READY_TIMEOUT, "READY").unwrap();
+
+    engine.unload_process(pid).unwrap();
+    assert!(hook_module_base(pid).is_none());
+    target.send_line("go").unwrap();
+    let result = target.next_line(RESULT_TIMEOUT).unwrap();
+    assert!(
+        result.starts_with("RESULT6 FAIL"),
+        "final unload must restore direct behavior: {result}"
+    );
+    assert!(target.wait_exit(Duration::from_secs(5)).unwrap().success());
+    assert!(process_info(pid).is_none());
+
+    let connects: Vec<String> = mock
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            ProxyEvent::Socks5Connect { target } => Some(target),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        connects,
+        vec![
+            "cycle-1.invalid:9001".to_string(),
+            "cycle-3.invalid:9003".to_string(),
+            "cycle-5.invalid:9005".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn unload_under_auto_inject_rule_is_not_reinjected_until_proxy_or_rule_reapplied() {
+    let dir = TempDir::new("unload-rule");
+    let mock = MockProxy::start(MockConfig::default()).unwrap();
+    let engine = engine_with(&dir, true);
+    let profile_id = add_socks5(&engine, &mock, "", "");
+
+    let copied = dir
+        .0
+        .join(format!("pproxy-unload-rule-{}.exe", std::process::id()));
+    std::fs::copy(target_exe(), &copied).unwrap();
+    let rule_name = copied.file_name().unwrap().to_string_lossy().to_string();
+    engine.upsert_rule(&rule_name, &profile_id, true).unwrap();
+
+    let mut target = TargetProcess::spawn(
+        &copied,
+        &[
+            "multi",
+            "tcp",
+            "unload-rule-1.invalid",
+            "9001",
+            "unload-rule-2.invalid",
+            "9002",
+            "unload-rule-3.invalid",
+            "9003",
+            "unload-rule-4.invalid",
+            "9004",
+            "unload-rule-5.invalid",
+            "9005",
+        ],
+    )
+    .unwrap();
+    target.expect_line(READY_TIMEOUT, "READY").unwrap();
+    let pid = target.pid();
+    wait_active(&engine, pid).unwrap();
+    target.send_line("go").unwrap();
+    let result = target.next_line(RESULT_TIMEOUT).unwrap();
+    assert!(result.starts_with("RESULT1 OK"), "result: {result}");
+    target.expect_line(READY_TIMEOUT, "READY").unwrap();
+
+    // Unload while the auto-inject rule still matches: the watcher must not
+    // immediately re-inject the same running instance.
+    engine.unload_process(pid).unwrap();
+    assert!(hook_module_base(pid).is_none());
+    assert!(engine.session(pid).is_none());
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(
+        hook_module_base(pid).is_none(),
+        "auto-inject watcher must not re-inject an explicitly unloaded PID"
+    );
+    assert!(engine.session(pid).is_none());
+    target.send_line("go").unwrap();
+    let result = target.next_line(RESULT_TIMEOUT).unwrap();
+    assert!(
+        result.starts_with("RESULT2 FAIL"),
+        "unloaded target should be direct until re-proxied: {result}"
+    );
+    target.expect_line(READY_TIMEOUT, "READY").unwrap();
+
+    // Manual Proxy clears the suppression.
+    engine.inject_process(pid, &profile_id).unwrap();
+    wait_active(&engine, pid).unwrap();
+    target.send_line("go").unwrap();
+    let result = target.next_line(RESULT_TIMEOUT).unwrap();
+    assert!(
+        result.starts_with("RESULT3 OK"),
+        "manual inject should clear suppression: {result}"
+    );
+    target.expect_line(READY_TIMEOUT, "READY").unwrap();
+
+    // Unload again; explicit rule re-apply clears suppression and injects.
+    engine.unload_process(pid).unwrap();
+    assert!(hook_module_base(pid).is_none());
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(hook_module_base(pid).is_none());
+    target.send_line("go").unwrap();
+    let result = target.next_line(RESULT_TIMEOUT).unwrap();
+    assert!(
+        result.starts_with("RESULT4 FAIL"),
+        "second unload should be suppressed as well: {result}"
+    );
+    target.expect_line(READY_TIMEOUT, "READY").unwrap();
+
+    let outcome = engine.apply_rule_now(&rule_name);
+    assert_eq!(outcome.matched, 1, "outcome: {outcome:?}");
+    assert_eq!(outcome.activated, 1, "outcome: {outcome:?}");
+    wait_active(&engine, pid).unwrap();
+    target.send_line("go").unwrap();
+    let result = target.next_line(RESULT_TIMEOUT).unwrap();
+    assert!(
+        result.starts_with("RESULT5 OK"),
+        "re-applying the rule should proxy again: {result}"
+    );
+    assert!(target.wait_exit(Duration::from_secs(5)).unwrap().success());
+    assert!(wait_until(Duration::from_secs(3), || engine
+        .session(pid)
+        .is_none()));
+
+    // A *new* process with the same executable name is not suppressed: the
+    // rule's auto-inject must apply to the fresh PID.
+    let mut relaunch = TargetProcess::spawn(
+        &copied,
+        &["one", "tcp", "unload-rule-relaunch.invalid", "9006"],
+    )
+    .unwrap();
+    relaunch.expect_line(READY_TIMEOUT, "READY").unwrap();
+    let relaunch_pid = relaunch.pid();
+    assert_ne!(relaunch_pid, pid);
+    wait_active(&engine, relaunch_pid).unwrap();
+    relaunch.send_line("go").unwrap();
+    let result = relaunch.next_line(RESULT_TIMEOUT).unwrap();
+    assert!(
+        result.starts_with("RESULT OK"),
+        "relaunched process should be auto-injected: {result}\nlogs:\n{:#?}",
+        engine.logs_since(0)
+    );
+    assert!(
+        relaunch
+            .wait_exit(Duration::from_secs(5))
+            .unwrap()
+            .success()
+    );
+    assert!(wait_until(Duration::from_secs(3), || engine
+        .session(relaunch_pid)
+        .is_none()));
+
+    let connects: Vec<String> = mock
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            ProxyEvent::Socks5Connect { target } => Some(target),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        connects,
+        vec![
+            "unload-rule-1.invalid:9001".to_string(),
+            "unload-rule-3.invalid:9003".to_string(),
+            "unload-rule-5.invalid:9005".to_string(),
+            "unload-rule-relaunch.invalid:9006".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn unload_aborts_while_app_holds_fake_dns_result_then_succeeds_after_free() {
+    let dir = TempDir::new("unload-dns-hold");
+    let mock = MockProxy::start(MockConfig::default()).unwrap();
+    let engine = engine_with(&dir, false);
+    let profile_id = add_socks5(&engine, &mock, "", "");
+
+    let mut target =
+        TargetProcess::spawn(Path::new(target_exe()), &["dns-hold", "dns-hold.invalid"]).unwrap();
+    target.expect_line(READY_TIMEOUT, "READY").unwrap();
+    let pid = target.pid();
+    engine.inject_process(pid, &profile_id).unwrap();
+    wait_active(&engine, pid).unwrap();
+
+    target.send_line("go").unwrap();
+    let result = target.next_line(RESULT_TIMEOUT).unwrap();
+    assert!(
+        result.starts_with("RESULT1 OK"),
+        "target should hold a fake getaddrinfo result: {result}\nlogs:\n{:#?}",
+        engine.logs_since(0)
+    );
+    target.expect_line(READY_TIMEOUT, "READY").unwrap();
+
+    // The application still owns a hook-allocated ADDRINFO pointer, so the
+    // hook must refuse to unmap itself and restore the previous state.
+    let err = engine
+        .unload_process(pid)
+        .expect_err("unload must abort while a fake DNS result is held");
+    assert!(
+        err.to_string().contains("中止") || err.to_string().contains("aborted"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        hook_module_base(pid).is_some(),
+        "aborted unload must leave the hook DLL mapped"
+    );
+    assert_eq!(
+        engine.session(pid).map(|s| s.state),
+        Some(SessionState::Active),
+        "hook must restore its previous enabled state after abort"
+    );
+
+    // The restored hook still handles freeaddrinfo, and can then unload.
+    target.send_line("go").unwrap();
+    let result = target.next_line(RESULT_TIMEOUT).unwrap();
+    assert!(
+        result.starts_with("RESULT2 OK"),
+        "freeaddrinfo should still work through the restored hook: {result}\nlogs:\n{:#?}",
+        engine.logs_since(0)
+    );
+    assert!(target.wait_exit(Duration::from_secs(5)).unwrap().success());
+    assert!(wait_until(Duration::from_secs(3), || engine
+        .session(pid)
+        .is_none()));
+
+    // Target exited, so unload_process is a clean no-op (process gone).
+    engine.unload_process(pid).unwrap();
+}
+
+#[test]
+fn unload_all_unloads_multiple_processes() {
+    let dir = TempDir::new("unload-all");
+    let mock = MockProxy::start(MockConfig::default()).unwrap();
+    let engine = engine_with(&dir, false);
+    let profile_id = add_socks5(&engine, &mock, "", "");
+
+    let copied = dir
+        .0
+        .join(format!("pproxy-unload-all-{}.exe", std::process::id()));
+    std::fs::copy(target_exe(), &copied).unwrap();
+    let mut target_a =
+        TargetProcess::spawn(&copied, &["one", "tcp", "unload-all-a.invalid", "9001"]).unwrap();
+    let mut target_b =
+        TargetProcess::spawn(&copied, &["one", "tcp", "unload-all-b.invalid", "9002"]).unwrap();
+    target_a.expect_line(READY_TIMEOUT, "READY").unwrap();
+    target_b.expect_line(READY_TIMEOUT, "READY").unwrap();
+
+    engine.inject_process(target_a.pid(), &profile_id).unwrap();
+    engine.inject_process(target_b.pid(), &profile_id).unwrap();
+    wait_active(&engine, target_a.pid()).unwrap();
+    wait_active(&engine, target_b.pid()).unwrap();
+    assert!(hook_module_base(target_a.pid()).is_some());
+    assert!(hook_module_base(target_b.pid()).is_some());
+
+    let outcome = engine.unload_all();
+    assert_eq!(outcome.unloaded, 2, "outcome: {outcome:?}");
+    assert_eq!(outcome.failed, 0, "outcome: {outcome:?}");
+    assert!(hook_module_base(target_a.pid()).is_none());
+    assert!(hook_module_base(target_b.pid()).is_none());
+    assert!(engine.sessions().is_empty());
+    assert!(process_info(target_a.pid()).is_some());
+    assert!(process_info(target_b.pid()).is_some());
+
+    target_a.send_line("go").unwrap();
+    let result = target_a.next_line(RESULT_TIMEOUT).unwrap();
+    assert!(result.starts_with("RESULT FAIL"), "result A: {result}");
+    target_b.send_line("go").unwrap();
+    let result = target_b.next_line(RESULT_TIMEOUT).unwrap();
+    assert!(result.starts_with("RESULT FAIL"), "result B: {result}");
+    assert!(
+        target_a
+            .wait_exit(Duration::from_secs(5))
+            .unwrap()
+            .success()
+    );
+    assert!(
+        target_b
+            .wait_exit(Duration::from_secs(5))
+            .unwrap()
+            .success()
+    );
 }
 
 const FAILURE_COOLDOWN_WAIT: Duration = Duration::from_millis(5_300);

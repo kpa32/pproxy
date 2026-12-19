@@ -38,6 +38,21 @@ static ALLOCS4: LazyLock<Mutex<HashMap<usize, NodeVec4>>> =
 static ALLOCSW: LazyLock<Mutex<HashMap<usize, NodeVecW>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Number of fake ADDRINFO lists still owned by the application. Unload waits
+/// for this to reach zero before disabling the freeaddrinfo hooks so the
+/// application can never pass a hook-owned pointer to the original free.
+pub fn outstanding_allocations() -> usize {
+    let count4 = ALLOCS4.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let countw = ALLOCSW.lock().unwrap_or_else(|e| e.into_inner()).len();
+    count4 + countw
+}
+
+/// Release the hash-map backing allocations (call only when empty).
+pub fn cleanup_maps() {
+    *ALLOCS4.lock().unwrap_or_else(|e| e.into_inner()) = HashMap::new();
+    *ALLOCSW.lock().unwrap_or_else(|e| e.into_inner()) = HashMap::new();
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DnsDecision {
     Fake,
@@ -296,6 +311,7 @@ pub unsafe extern "system" fn getaddrinfo_detour(
     phints: *const ADDRINFOA,
     ppresult: *mut *mut ADDRINFOA,
 ) -> i32 {
+    let _detour = crate::state::DetourGuard::enter();
     let Some(originals) = sys::originals() else {
         return windows_sys::Win32::Networking::WinSock::WSAHOST_NOT_FOUND;
     };
@@ -357,6 +373,7 @@ pub unsafe extern "system" fn getaddrinfo_w_detour(
     phints: *const ADDRINFOW,
     ppresult: *mut *mut ADDRINFOW,
 ) -> i32 {
+    let _detour = crate::state::DetourGuard::enter();
     let Some(originals) = sys::originals() else {
         return windows_sys::Win32::Networking::WinSock::WSAHOST_NOT_FOUND;
     };
@@ -412,6 +429,7 @@ pub unsafe extern "system" fn getaddrinfo_w_detour(
 }
 
 pub unsafe extern "system" fn freeaddrinfo_detour(paddrinfo: *const ADDRINFOA) {
+    let _detour = crate::state::DetourGuard::enter();
     if paddrinfo.is_null() {
         return;
     }
@@ -439,6 +457,7 @@ pub unsafe extern "system" fn freeaddrinfo_detour(paddrinfo: *const ADDRINFOA) {
 
 #[allow(non_snake_case)]
 pub unsafe extern "system" fn freeaddrinfo_w_detour(paddrinfo: *const ADDRINFOW) {
+    let _detour = crate::state::DetourGuard::enter();
     if paddrinfo.is_null() {
         return;
     }

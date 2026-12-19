@@ -13,6 +13,8 @@
 //!                                              step is driven by a `go` line and
 //!                                              prints `RESULT<n>` followed by a new
 //!                                              `READY` barrier
+//!   dns-hold <host>                            holds a raw getaddrinfo result until
+//!                                              a second `go` frees it (unload tests)
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
@@ -96,6 +98,51 @@ fn run() -> i32 {
                 }
                 let _ = std::io::stdout().flush();
             }
+            0
+        }
+        "dns-hold" => {
+            if args.len() != 2 {
+                eprintln!("usage: dns-hold <host>");
+                return 2;
+            }
+            if !wait_go(&mut stdin) {
+                return 1;
+            }
+            use windows_sys::Win32::Networking::WinSock::{
+                ADDRINFOA, WSADATA, WSAStartup, freeaddrinfo, getaddrinfo,
+            };
+            let mut wsa: WSADATA = unsafe { std::mem::zeroed() };
+            let startup = unsafe { WSAStartup(0x0202, &mut wsa) };
+            let host = std::ffi::CString::new(args[1].as_str()).unwrap_or_default();
+            let service = std::ffi::CString::new("80").unwrap();
+            let mut result: *mut ADDRINFOA = std::ptr::null_mut();
+            let rc = if startup == 0 {
+                unsafe {
+                    getaddrinfo(
+                        host.as_ptr() as *const u8,
+                        service.as_ptr() as *const u8,
+                        std::ptr::null(),
+                        &mut result,
+                    )
+                }
+            } else {
+                -1
+            };
+            let held = rc == 0 && !result.is_null();
+            println!("RESULT1 {} held", if held { "OK" } else { "FAIL" });
+            println!("READY");
+            let _ = std::io::stdout().flush();
+            if !wait_go(&mut stdin) {
+                if held {
+                    unsafe { freeaddrinfo(result) };
+                }
+                return 1;
+            }
+            if held {
+                unsafe { freeaddrinfo(result) };
+            }
+            println!("RESULT2 OK freed");
+            let _ = std::io::stdout().flush();
             0
         }
         _ => {

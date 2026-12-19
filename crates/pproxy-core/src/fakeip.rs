@@ -142,6 +142,19 @@ impl FakeIpPool {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    /// Drop all mappings and release their allocations (used before the hook
+    /// DLL unloads so repeated inject/unload cycles do not retain memory).
+    pub fn clear(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        *inner = Inner {
+            next: FAKE_IP_FIRST,
+            generation: 0,
+            by_domain: HashMap::new(),
+            by_ip: HashMap::new(),
+            order: VecDeque::new(),
+        };
+    }
 }
 
 fn normalize_domain(domain: &str) -> String {
@@ -170,6 +183,9 @@ mod tests {
         assert!(is_fake_ip(a));
         assert_eq!(pool.lookup(a).as_deref(), Some("example.com"));
         assert_eq!(pool.len(), 1);
+        pool.clear();
+        assert!(pool.is_empty());
+        assert_eq!(pool.lookup(a), None);
     }
 
     #[test]

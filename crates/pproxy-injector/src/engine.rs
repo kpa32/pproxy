@@ -23,6 +23,8 @@ const SESSION_POLL_INTERVAL: Duration = Duration::from_millis(150);
 const STATE_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 const DISCOVERY_LISTEN_WAIT: Duration = Duration::from_millis(300);
 const AUTO_RETRY_BACKOFF: Duration = Duration::from_secs(8);
+/// Hook-side unload drain timeout is 8s + 2s + 2s; give it margin.
+const UNLOAD_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone)]
 pub struct EngineOptions {
@@ -79,6 +81,10 @@ pub enum EngineError {
     Pipe(String),
     #[error("无法解析代理地址: {0}")]
     Resolve(String),
+    #[error("进程 PID {0} 正在卸载 Hook")]
+    Unloading(u32),
+    #[error("卸载 Hook 超时: PID {0}")]
+    UnloadTimeout(u32),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,6 +94,8 @@ pub enum SessionState {
     /// The hook DLL is resident and connected, but proxying is paused
     /// (`Disable`); it can be re-enabled without injecting again.
     Disabled,
+    /// The hook DLL is being safely unloaded (restoring original APIs).
+    Unloading,
     Failed(String),
 }
 
@@ -95,6 +103,13 @@ impl SessionState {
     pub fn is_live(&self) -> bool {
         matches!(self, Self::Connecting | Self::Active)
     }
+}
+
+/// Summary of an unload-all request.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UnloadOutcome {
+    pub unloaded: usize,
+    pub failed: usize,
 }
 
 /// Summary of applying an auto-inject rule to processes that are already
@@ -181,6 +196,11 @@ struct EngineInner {
     watcher_stop: AtomicBool,
     shutting_down: AtomicBool,
     auto_attempts: Mutex<HashMap<u32, (String, Instant)>>,
+    /// Processes explicitly unloaded by the user while their executable still
+    /// matches an auto-inject rule: pid → lower-case executable name. Cleared
+    /// when the process exits, the user manually proxies it, or a rule is
+    /// explicitly re-applied.
+    suppressed: Mutex<HashMap<u32, String>>,
     /// Serializes injection/attach attempts so the watcher and explicit UI
     /// actions never inject the same process concurrently.
     inject_lock: Mutex<()>,
@@ -219,6 +239,7 @@ impl Engine {
             watcher_stop: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
             auto_attempts: Mutex::new(HashMap::new()),
+            suppressed: Mutex::new(HashMap::new()),
             inject_lock: Mutex::new(()),
             options,
         });
@@ -356,6 +377,34 @@ impl Engine {
 
     pub fn stop_process(&self, pid: u32) -> Result<(), EngineError> {
         self.inner.stop_process(pid)
+    }
+
+    /// Safely unload the hook DLL from one process, restoring its original
+    /// WinSock/DNS behavior. The process is suppressed from background
+    /// auto-injection until it exits or the user explicitly proxies it again.
+    pub fn unload_process(&self, pid: u32) -> Result<(), EngineError> {
+        self.inner.unload_process(pid)
+    }
+
+    /// Unload every injected hook DLL currently tracked by the engine.
+    pub fn unload_all(&self) -> UnloadOutcome {
+        let pids: Vec<u32> = self
+            .inner
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .map(|s| s.info.lock().unwrap_or_else(|e| e.into_inner()).pid)
+            .collect();
+        let mut outcome = UnloadOutcome::default();
+        for pid in pids {
+            match self.inner.unload_process(pid) {
+                Ok(()) => outcome.unloaded += 1,
+                Err(EngineError::Unloading(_)) => {}
+                Err(_) => outcome.failed += 1,
+            }
+        }
+        outcome
     }
 
     /// Pause proxying on every live session (hooks remain resident).
@@ -935,6 +984,12 @@ impl EngineInner {
         auto: bool,
     ) -> Result<(), EngineError> {
         let _inject_guard = self.inject_lock.lock().unwrap_or_else(|e| e.into_inner());
+        // An explicit/manual injection (or a re-apply) clears any cleanup
+        // suppression for this PID.
+        self.suppressed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&pid);
         let cfg = self
             .config
             .lock()
@@ -960,6 +1015,9 @@ impl EngineInner {
             match session.state() {
                 SessionState::Active | SessionState::Connecting => {
                     return Err(EngineError::AlreadyInjected(pid));
+                }
+                SessionState::Unloading => {
+                    return Err(EngineError::Unloading(pid));
                 }
                 SessionState::Disabled | SessionState::Failed(_) => {
                     if let Some(pipe) = session.cmd_pipe() {
@@ -1332,16 +1390,23 @@ impl EngineInner {
                     if !self.shutting_down.load(Ordering::SeqCst) {
                         let alive = process::is_process_alive(pid);
                         let lang = self.language();
+                        let unloading = matches!(session.state(), SessionState::Unloading);
                         self.push_log(
-                            if alive {
-                                LogLevel::Warn
-                            } else {
+                            if unloading || !alive {
                                 LogLevel::Info
+                            } else {
+                                LogLevel::Warn
                             },
                             EventCategory::Lifecycle,
                             Some(pid),
                             Some(&process_name),
-                            if alive {
+                            if unloading {
+                                t(
+                                    lang,
+                                    "Hook 已卸载，目标恢复原生网络行为",
+                                    "Hook unloaded; target restored to native networking",
+                                )
+                            } else if alive {
                                 t(
                                     lang,
                                     "hook 连接意外关闭",
@@ -1384,7 +1449,10 @@ impl EngineInner {
             .get(&pid)
             .cloned()
             .ok_or(EngineError::NotInjected(pid))?;
-        if matches!(session.state(), SessionState::Disabled) {
+        if matches!(
+            session.state(),
+            SessionState::Disabled | SessionState::Unloading
+        ) {
             return Ok(());
         }
         let pipe = session.cmd_pipe().ok_or_else(|| {
@@ -1395,7 +1463,10 @@ impl EngineInner {
             .map_err(|err| EngineError::Pipe(err.to_string()))?;
         let deadline = Instant::now() + STATE_WAIT_TIMEOUT;
         while Instant::now() < deadline {
-            if matches!(session.state(), SessionState::Disabled) {
+            if matches!(
+                session.state(),
+                SessionState::Disabled | SessionState::Unloading
+            ) {
                 return Ok(());
             }
             if !process::is_process_alive(pid) {
@@ -1438,6 +1509,16 @@ impl EngineInner {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let current_pid = process::current_pid();
+        // Forget cleanup suppressions for processes that exited (or whose PID
+        // got reused by a different executable).
+        {
+            let mut suppressed = self.suppressed.lock().unwrap_or_else(|e| e.into_inner());
+            suppressed.retain(|pid, name| {
+                processes
+                    .iter()
+                    .any(|p| p.pid == *pid && p.name.eq_ignore_ascii_case(name))
+            });
+        }
         // Any session (including Disabled) means the hook is already loaded;
         // never inject again and never auto-resume a manually paused target.
         let hooked_sessions: HashSet<u32> = self
@@ -1457,6 +1538,9 @@ impl EngineInner {
                 .filter(|p| p.pid != current_pid && p.name.eq_ignore_ascii_case(&rule.process_name))
             {
                 if hooked_sessions.contains(&proc_info.pid) {
+                    continue;
+                }
+                if self.is_suppressed(proc_info.pid, &proc_info.name) {
                     continue;
                 }
                 if self.in_backoff(proc_info.pid, &rule.profile_id) {
@@ -1524,6 +1608,13 @@ impl EngineInner {
         if matching.is_empty() {
             return outcome;
         }
+        // Explicit rule application clears previous cleanup suppression.
+        {
+            let mut suppressed = self.suppressed.lock().unwrap_or_else(|e| e.into_inner());
+            for proc_info in &matching {
+                suppressed.remove(&proc_info.pid);
+            }
+        }
 
         for proc_info in matching {
             let pid = proc_info.pid;
@@ -1533,7 +1624,12 @@ impl EngineInner {
                 .unwrap_or_else(|e| e.into_inner())
                 .get(&pid)
                 .cloned();
-            if let Some(session) = existing
+            if let Some(session) = existing.as_ref()
+                && matches!(session.state(), SessionState::Unloading)
+            {
+                continue;
+            }
+            if let Some(session) = existing.as_ref()
                 && session.state().is_live()
             {
                 let needs_update = {
@@ -1599,6 +1695,132 @@ impl EngineInner {
             }
         }
         outcome
+    }
+
+    fn is_suppressed(&self, pid: u32, process_name: &str) -> bool {
+        self.suppressed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&pid)
+            .map(|name| name.eq_ignore_ascii_case(process_name))
+            .unwrap_or(false)
+    }
+
+    /// Safely unload the hook DLL from one target process.
+    fn unload_process(&self, pid: u32) -> Result<(), EngineError> {
+        let session = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&pid)
+            .cloned();
+        let Some(session) = session else {
+            if !process::is_process_alive(pid) || process::hook_module_base(pid).is_none() {
+                return Ok(());
+            }
+            return Err(EngineError::NotInjected(pid));
+        };
+        let info = session
+            .info
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if matches!(session.state(), SessionState::Unloading) {
+            return Err(EngineError::Unloading(pid));
+        }
+        let previous_state = session.state();
+        // Suppress background auto-injection for this running PID before the
+        // session disappears so the watcher cannot immediately re-inject it.
+        self.suppressed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(pid, info.process_name.to_ascii_lowercase());
+
+        if !process::is_process_alive(pid) || process::hook_module_base(pid).is_none() {
+            self.remove_session(pid, &session);
+            return Ok(());
+        }
+        let Some(pipe) = session.cmd_pipe() else {
+            self.suppressed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&pid);
+            let lang = self.language();
+            return Err(EngineError::Pipe(
+                t(lang, "命令管道已关闭", "Command pipe is closed").to_string(),
+            ));
+        };
+        session.set_state(SessionState::Unloading);
+        if let Err(err) = pipe.write_message(&InjectorMessage::Unload) {
+            if !process::is_process_alive(pid) || process::hook_module_base(pid).is_none() {
+                self.remove_session(pid, &session);
+                return Ok(());
+            }
+            session.set_state(previous_state);
+            self.suppressed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&pid);
+            return Err(EngineError::Pipe(err.to_string()));
+        }
+
+        let deadline = Instant::now() + UNLOAD_TIMEOUT;
+        loop {
+            if !process::is_process_alive(pid) || process::hook_module_base(pid).is_none() {
+                break;
+            }
+            if !matches!(session.state(), SessionState::Unloading) {
+                // The hook aborted the unload and reported `State` (aborted
+                // because a call or DNS result was still in flight).
+                let lang = self.language();
+                self.suppressed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&pid);
+                return Err(EngineError::Pipe(
+                    t(
+                        lang,
+                        "Hook 卸载被中止（仍有活动网络调用或应用持有的 DNS 结果），请稍后重试",
+                        "Hook unload was aborted (active network calls or application-held DNS results remain); try again later",
+                    )
+                    .to_string(),
+                ));
+            }
+            if Instant::now() >= deadline {
+                if matches!(session.state(), SessionState::Unloading) {
+                    session.set_state(previous_state);
+                }
+                self.suppressed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&pid);
+                self.push_log_l10n(
+                    LogLevel::Warn,
+                    EventCategory::Lifecycle,
+                    Some(pid),
+                    Some(&info.process_name),
+                    || format!("卸载 Hook 超时（PID {pid}）"),
+                    || format!("Hook unload timed out (PID {pid})"),
+                );
+                return Err(EngineError::UnloadTimeout(pid));
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        // Give the session thread a moment to observe the closed event pipe
+        // and remove itself, then make sure the map entry is gone.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline
+            && self
+                .sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&pid)
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        self.remove_session(pid, &session);
+        Ok(())
     }
 
     fn in_backoff(&self, pid: u32, profile_id: &str) -> bool {

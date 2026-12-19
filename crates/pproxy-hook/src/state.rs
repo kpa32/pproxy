@@ -1,14 +1,15 @@
 //! Process-wide hook state: runtime configuration, fake-IP pool, event
 //! channel and the thread-local reentrancy guard.
 //!
-//! The DLL stays resident for the lifetime of the target process. Proxying is
-//! toggled by sending `Init`/`Update` (enable) or `Disable` (pause) over the
-//! command pipe; hooks are installed once at load and never uninstalled.
+//! The DLL stays resident until the target exits or PProxy sends `Unload`.
+//! Proxying is toggled by sending `Init`/`Update` (enable) or `Disable`
+//! (pause) over the command pipe. Unload drains in-flight detours, restores
+//! original APIs and frees the module so it can be injected again later.
 
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
@@ -60,7 +61,7 @@ pub struct HookState {
     /// Tracks FIONBIO per socket so connect can restore non-blocking mode.
     pub nbio: Mutex<HashMap<usize, bool>>,
     language: AtomicU8,
-    events: OnceLock<SyncSender<HookMessage>>,
+    events: Mutex<Option<SyncSender<HookMessage>>>,
 }
 
 impl HookState {
@@ -71,7 +72,7 @@ impl HookState {
             hooks_ready: AtomicBool::new(false),
             nbio: Mutex::new(HashMap::new()),
             language: AtomicU8::new(0),
-            events: OnceLock::new(),
+            events: Mutex::new(None),
         }
     }
 
@@ -133,14 +134,84 @@ impl HookState {
     }
 
     pub fn init_event_sender(&self, tx: SyncSender<HookMessage>) -> bool {
-        self.events.set(tx).is_ok()
+        let mut events = self.events.lock().unwrap_or_else(|e| e.into_inner());
+        if events.is_some() {
+            return false;
+        }
+        *events = Some(tx);
+        true
     }
 
     pub fn send_message(&self, msg: HookMessage) -> bool {
-        match self.events.get() {
+        let events = self.events.lock().unwrap_or_else(|e| e.into_inner());
+        match events.as_ref() {
             Some(tx) => tx.try_send(msg).is_ok(),
             None => false,
         }
+    }
+
+    /// Begin unloading: stop proxying immediately while preserving the
+    /// current configuration in case the unload has to be aborted.
+    pub fn pause_for_unload(&self) -> bool {
+        let was_enabled = self.enabled.swap(false, Ordering::SeqCst);
+        UNLOADING.store(true, Ordering::SeqCst);
+        reset_proxy_health();
+        was_enabled
+    }
+
+    /// Restore the previous enabled state if the unload could not finish.
+    pub fn resume_after_failed_unload(&self, was_enabled: bool) {
+        let has_config = self
+            .config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        self.enabled
+            .store(was_enabled && has_config, Ordering::SeqCst);
+        UNLOADING.store(false, Ordering::SeqCst);
+    }
+
+    /// Drop owned heap allocations right before the DLL is unmapped so
+    /// repeated inject/unload cycles do not leak target-process memory.
+    pub fn cleanup_for_unload(&self) {
+        *self.config.write().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.nbio.lock().unwrap_or_else(|e| e.into_inner()) = HashMap::new();
+        self.events.lock().unwrap_or_else(|e| e.into_inner()).take();
+        reset_proxy_health();
+    }
+}
+
+/// Number of threads currently executing inside a hook detour.
+static ACTIVE_DETOURS: AtomicUsize = AtomicUsize::new(0);
+/// Set once the unload sequence starts; all detours immediately pass through
+/// and new fake DNS allocations are disabled.
+static UNLOADING: AtomicBool = AtomicBool::new(false);
+
+pub fn is_unloading() -> bool {
+    UNLOADING.load(Ordering::SeqCst)
+}
+
+pub fn active_detours() -> usize {
+    ACTIVE_DETOURS.load(Ordering::SeqCst)
+}
+
+/// RAII guard held for the whole duration of every detour (including the
+/// original WinSock call) so unload can wait until no target thread executes
+/// code inside the hook DLL.
+pub struct DetourGuard;
+
+impl DetourGuard {
+    #[inline]
+    pub fn enter() -> Self {
+        ACTIVE_DETOURS.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for DetourGuard {
+    #[inline]
+    fn drop(&mut self) {
+        ACTIVE_DETOURS.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -281,5 +352,16 @@ impl Drop for HookGuard {
 
 /// Quick check used at the top of every detour: should we bypass?
 pub fn passthrough() -> bool {
-    in_hook() || state().map(|s| !s.is_enabled()).unwrap_or(true)
+    in_hook() || is_unloading() || state().map(|s| !s.is_enabled()).unwrap_or(true)
+}
+
+/// Release hook-owned heap allocations right before DLL unmapping.
+pub fn cleanup_before_unload() {
+    if let Some(st) = state() {
+        st.cleanup_for_unload();
+    }
+    if let Some(pool) = POOL.get() {
+        pool.clear();
+    }
+    reset_proxy_health();
 }

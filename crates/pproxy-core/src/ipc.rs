@@ -74,6 +74,10 @@ pub enum InjectorMessage {
     /// Pause proxying: detours pass through to the original WinSock APIs while
     /// the DLL stays resident for a later `Init`.
     Disable,
+    /// Safely unload the hook DLL: restore all original APIs, stop internal
+    /// threads and free the module. The command pipe closes during unload;
+    /// callers confirm completion by observing the module disappear.
+    Unload,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -206,6 +210,7 @@ mod tests {
                 config: sample_config(),
             },
             InjectorMessage::Disable,
+            InjectorMessage::Unload,
         ];
         let mut buf = Vec::new();
         for msg in &msgs {

@@ -180,6 +180,10 @@ impl PProxyApp {
                             .unwrap_or(false)
                     })
                     .count();
+                let injected = matching
+                    .iter()
+                    .filter(|proc_info| self.session_for(proc_info.pid).is_some())
+                    .count();
                 let first_path = matching.iter().find_map(|proc_info| proc_info.path.clone());
                 let icon_image = first_path
                     .as_deref()
@@ -264,6 +268,17 @@ impl PProxyApp {
                             || format!("{live}/{running} proxied"),
                         ),
                         p.success,
+                        p,
+                    )
+                    .into_any_element()
+                } else if injected > 0 {
+                    ui::chip(
+                        tf(
+                            lang,
+                            || format!("{injected}/{running} 已注入"),
+                            || format!("{injected}/{running} injected"),
+                        ),
+                        p.info,
                         p,
                     )
                     .into_any_element()

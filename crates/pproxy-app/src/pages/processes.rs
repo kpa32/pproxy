@@ -26,12 +26,16 @@ fn status_chip(state: Option<&SessionState>, lang: Language, p: &Palette) -> Any
         Some(SessionState::Connecting) => {
             ui::chip(t(lang, "连接中", "Connecting"), p.warning, p).into_any_element()
         }
+        Some(SessionState::Disabled) => {
+            ui::chip(t(lang, "已注入·暂停", "Injected · paused"), p.info, p).into_any_element()
+        }
+        Some(SessionState::Unloading) => {
+            ui::chip(t(lang, "卸载中", "Unloading"), p.warning, p).into_any_element()
+        }
         Some(SessionState::Failed(_)) => {
             ui::chip(t(lang, "异常", "Error"), p.danger, p).into_any_element()
         }
-        Some(SessionState::Disabled) | None => {
-            ui::neutral_chip(t(lang, "未代理", "Not proxied"), p).into_any_element()
-        }
+        None => ui::neutral_chip(t(lang, "未注入", "Not injected"), p).into_any_element(),
     }
 }
 
@@ -250,49 +254,67 @@ impl PProxyApp {
             .child(div().flex_1().child(t(lang, "进程", "Process")))
             .child(
                 div()
-                    .w(px(170.))
+                    .w(px(168.))
                     .flex_none()
                     .child(t(lang, "出口", "Egress")),
             )
             .child(
                 div()
-                    .w(px(92.))
+                    .w(px(118.))
                     .flex_none()
                     .child(t(lang, "状态", "Status")),
             )
             .child(
                 div()
-                    .w(px(78.))
+                    .w(px(116.))
                     .flex_none()
                     .text_right()
                     .child(t(lang, "操作", "Action")),
             );
 
+        let injected = self.sessions.len();
+        let footer_text = match lang {
+            Language::ZhCn => format!(
+                "共 {total} 个进程 · 显示 {matched_groups} 组 / {matched_processes} 个 · 已注入 {injected} 个 · 已代理 {proxied} 个"
+            ),
+            Language::En => {
+                let total_word = if total == 1 { "process" } else { "processes" };
+                let group_word = if matched_groups == 1 {
+                    "group"
+                } else {
+                    "groups"
+                };
+                let matched_word = if matched_processes == 1 {
+                    "process"
+                } else {
+                    "processes"
+                };
+                format!(
+                    "{total} {total_word} · showing {matched_groups} {group_word} / {matched_processes} {matched_word} · {injected} injected · {proxied} proxied"
+                )
+            }
+        };
+        let unload_all = (injected > 0).then(|| {
+            Button::new("unload-all-processes")
+                .outline()
+                .small()
+                .label(t(lang, "卸载全部", "Unload all"))
+                .text_color(p.danger)
+                .on_click(cx.listener(|this, _, window, cx| this.unload_all_async(window, cx)))
+        });
         let footer = h_flex()
             .flex_none()
+            .items_center()
+            .justify_between()
+            .gap(px(10.))
             .px(px(16.))
-            .py(px(7.))
+            .py(px(6.))
             .border_t_1()
             .border_color(p.border)
             .text_size(px(11.))
             .text_color(p.muted_fg)
-            .child(match lang {
-                Language::ZhCn => format!(
-                    "共 {total} 个进程 · 显示 {matched_groups} 组 / {matched_processes} 个 · 已代理 {proxied} 个"
-                ),
-                Language::En => {
-                    let total_word = if total == 1 { "process" } else { "processes" };
-                    let group_word = if matched_groups == 1 { "group" } else { "groups" };
-                    let matched_word = if matched_processes == 1 {
-                        "process"
-                    } else {
-                        "processes"
-                    };
-                    format!(
-                        "{total} {total_word} · showing {matched_groups} {group_word} / {matched_processes} {matched_word} · {proxied} proxied"
-                    )
-                }
-            });
+            .child(div().flex_1().min_w_0().truncate().child(footer_text))
+            .when_some(unload_all, |el, button| el.child(button));
 
         v_flex()
             .size_full()
@@ -388,14 +410,37 @@ impl PProxyApp {
         name: &str,
         id_prefix: &str,
         lang: Language,
+        p: &Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let live = self
-            .session_for(pid)
+        let session = self.session_for(pid).cloned();
+        let live = session
+            .as_ref()
             .map(|session| session.state.is_live())
             .unwrap_or(false);
+        let injected = session.is_some();
         let is_injecting = self.injecting.contains(&pid);
-        if live {
+        let is_unloading = self.unloading.contains(&pid)
+            || matches!(
+                session.as_ref().map(|s| &s.state),
+                Some(SessionState::Unloading)
+            );
+        if is_unloading {
+            return h_flex()
+                .items_center()
+                .justify_end()
+                .child(
+                    Button::new(ElementId::Name(
+                        format!("{id_prefix}-unloading-{pid}").into(),
+                    ))
+                    .outline()
+                    .small()
+                    .label(t(lang, "卸载中", "Unloading"))
+                    .loading(true),
+                )
+                .into_any_element();
+        }
+        let primary: AnyElement = if live {
             let name_for_stop = name.to_string();
             let stop_id = ElementId::Name(format!("{id_prefix}-stop-{pid}").into());
             let can_click = !is_injecting;
@@ -425,7 +470,30 @@ impl PProxyApp {
                     }
                 }))
                 .into_any_element()
-        }
+        };
+        let unload: Option<AnyElement> = injected.then(|| {
+            let name_for_unload = name.to_string();
+            let unload_id = ElementId::Name(format!("{id_prefix}-unload-{pid}").into());
+            let can_click = !is_injecting && !is_unloading;
+            Button::new(unload_id)
+                .ghost()
+                .small()
+                .label(t(lang, "卸载", "Unload"))
+                .text_color(p.danger)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if can_click {
+                        this.unload_process(pid, name_for_unload.clone(), window, cx);
+                    }
+                }))
+                .into_any_element()
+        });
+        h_flex()
+            .items_center()
+            .justify_end()
+            .gap(px(3.))
+            .child(primary)
+            .when_some(unload, |el, unload| el.child(unload))
+            .into_any_element()
     }
 
     fn process_row(
@@ -450,7 +518,7 @@ impl PProxyApp {
             cx,
         );
 
-        let action = self.process_action_button(pid, &name, "proc", lang, cx);
+        let action = self.process_action_button(pid, &name, "proc", lang, p, cx);
 
         let arch = proc_info.arch.label();
         let path_text = proc_info
@@ -505,11 +573,17 @@ impl PProxyApp {
                             .child(path_text),
                     ),
             )
-            .child(div().w(px(170.)).flex_none().child(pill))
-            .child(h_flex().w(px(92.)).flex_none().items_center().child(status))
+            .child(div().w(px(168.)).flex_none().child(pill))
+            .child(
+                h_flex()
+                    .w(px(118.))
+                    .flex_none()
+                    .items_center()
+                    .child(status),
+            )
             .child(
                 div()
-                    .w(px(78.))
+                    .w(px(116.))
                     .flex_none()
                     .flex()
                     .justify_end()
@@ -526,10 +600,18 @@ impl PProxyApp {
         let lang = self.lang();
         let total = group.processes.len();
         let live = group.live_count(&self.sessions);
-        let any_injecting = group
+        let injected = group
             .processes
             .iter()
-            .any(|proc_info| self.injecting.contains(&proc_info.pid));
+            .filter(|proc_info| self.session_for(proc_info.pid).is_some())
+            .count();
+        let any_unloading = group.processes.iter().any(|proc_info| {
+            self.unloading.contains(&proc_info.pid)
+                || matches!(
+                    self.session_for(proc_info.pid).map(|s| &s.state),
+                    Some(SessionState::Unloading)
+                )
+        });
         let name = group.name.clone();
         let key_for_open = group.key.clone();
         let key_for_button = group.key.clone();
@@ -543,21 +625,36 @@ impl PProxyApp {
             ),
             p,
         );
-        let status: AnyElement = if live == 0 {
-            ui::neutral_chip(t(lang, "未代理", "Not proxied"), p).into_any_element()
-        } else if live == total {
-            ui::chip(t(lang, "已代理", "Proxied"), p.success, p).into_any_element()
-        } else {
+        let status: AnyElement = if live > 0 {
+            if live == total {
+                ui::chip(t(lang, "已代理", "Proxied"), p.success, p).into_any_element()
+            } else {
+                ui::chip(
+                    tf(
+                        lang,
+                        || format!("已代理 {live}/{total}"),
+                        || format!("{live}/{total} proxied"),
+                    ),
+                    p.success,
+                    p,
+                )
+                .into_any_element()
+            }
+        } else if any_unloading {
+            ui::chip(t(lang, "卸载中", "Unloading"), p.warning, p).into_any_element()
+        } else if injected > 0 {
             ui::chip(
                 tf(
                     lang,
-                    || format!("已代理 {live}/{total}"),
-                    || format!("{live}/{total} proxied"),
+                    || format!("{injected}/{total} 已注入"),
+                    || format!("{injected}/{total} injected"),
                 ),
-                p.success,
+                p.info,
                 p,
             )
             .into_any_element()
+        } else {
+            ui::neutral_chip(t(lang, "未注入", "Not injected"), p).into_any_element()
         };
 
         let pill = self.egress_pill(
@@ -636,17 +733,22 @@ impl PProxyApp {
                             .text_color(p.muted_fg),
                     ),
             )
-            .child(div().w(px(170.)).flex_none().child(pill))
-            .child(h_flex().w(px(92.)).flex_none().items_center().child(status))
+            .child(div().w(px(168.)).flex_none().child(pill))
             .child(
-                div().w(px(78.)).flex_none().flex().justify_end().child(
+                h_flex()
+                    .w(px(118.))
+                    .flex_none()
+                    .items_center()
+                    .child(status),
+            )
+            .child(
+                div().w(px(116.)).flex_none().flex().justify_end().child(
                     Button::new(ElementId::Name(
                         format!("proc-group-manage-{}", group.key).into(),
                     ))
                     .outline()
                     .small()
                     .label(t(lang, "查看", "View"))
-                    .loading(any_injecting)
                     .on_click(cx.listener(move |this, _, _window, cx| {
                         this.process_group_modal = Some(key_for_button.clone());
                         cx.notify();
@@ -665,14 +767,18 @@ impl PProxyApp {
         let lang = self.lang();
         let total = group.processes.len();
         let live = group.live_count(&self.sessions);
+        let injected = group
+            .processes
+            .iter()
+            .filter(|proc_info| self.session_for(proc_info.pid).is_some())
+            .count();
         let egress = self.egress_label(&group.name, lang);
-        let language = lang;
         let subtitle = tf(
-            language,
-            || format!("{total} 个实例 · {live} 个已代理 · 出口 {egress}"),
+            lang,
+            || format!("{total} 个实例 · 已注入 {injected} · 已代理 {live} · 出口 {egress}"),
             || {
                 let word = if total == 1 { "instance" } else { "instances" };
-                format!("{total} {word} · {live} proxied · egress {egress}")
+                format!("{total} {word} · {injected} injected · {live} proxied · egress {egress}")
             },
         );
 
@@ -688,21 +794,29 @@ impl PProxyApp {
         let mut instance_rows: Vec<AnyElement> = Vec::new();
         let mut live_pids: Vec<u32> = Vec::new();
         let mut idle_pids: Vec<u32> = Vec::new();
+        let mut injected_pids: Vec<u32> = Vec::new();
         let mut any_injecting = false;
+        let mut any_unloading = false;
         for proc_info in &group.processes {
             let pid = proc_info.pid;
             let session = self.session_for(pid).cloned();
             let is_live = session.as_ref().map(|s| s.state.is_live()).unwrap_or(false);
             let state = session.as_ref().map(|s| s.state.clone());
             let is_injecting = self.injecting.contains(&pid);
+            let is_unloading = self.unloading.contains(&pid)
+                || matches!(state.as_ref(), Some(SessionState::Unloading));
             any_injecting |= is_injecting;
+            any_unloading |= is_unloading;
+            if session.is_some() {
+                injected_pids.push(pid);
+            }
             if is_live {
                 live_pids.push(pid);
             } else {
                 idle_pids.push(pid);
             }
             let status = status_chip(state.as_ref(), lang, p);
-            let action = self.process_action_button(pid, &group.name, "group", lang, cx);
+            let action = self.process_action_button(pid, &group.name, "group", lang, p, cx);
             let path_text = proc_info
                 .path
                 .as_deref()
@@ -750,7 +864,7 @@ impl PProxyApp {
                     .child(h_flex().flex_none().items_center().child(status))
                     .child(
                         div()
-                            .w(px(78.))
+                            .w(px(116.))
                             .flex_none()
                             .flex()
                             .justify_end()
@@ -795,6 +909,25 @@ impl PProxyApp {
                 }))
         });
 
+        let name_for_all_unload = group.name.clone();
+        let injected_for_all_unload = injected_pids.clone();
+        let unload_all_btn: Option<Button> = (!injected_pids.is_empty()).then(|| {
+            Button::new("group-unload-all")
+                .outline()
+                .small()
+                .label(t(lang, "全部卸载", "Unload all"))
+                .text_color(p.danger)
+                .loading(any_unloading)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.unload_group(
+                        injected_for_all_unload.clone(),
+                        name_for_all_unload.clone(),
+                        window,
+                        cx,
+                    );
+                }))
+        });
+
         let body = v_flex()
             .w_full()
             .gap(px(13.))
@@ -826,7 +959,8 @@ impl PProxyApp {
                             .items_center()
                             .gap(px(8.))
                             .when_some(proxy_all_btn, |el, btn| el.child(btn))
-                            .when_some(stop_all_btn, |el, btn| el.child(btn)),
+                            .when_some(stop_all_btn, |el, btn| el.child(btn))
+                            .when_some(unload_all_btn, |el, btn| el.child(btn)),
                     )
                     .child(
                         Button::new("group-modal-close")

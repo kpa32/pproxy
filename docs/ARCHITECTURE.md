@@ -39,12 +39,12 @@ pproxy_hook.dll
 
 - 数据路径不经过 `pproxy.exe`，UI 无需实现高性能 TCP/UDP 中继；
 - pproxy.exe 退出、崩溃或重启不影响目标进程的代理数据面；
-- Hook 只注入一次并常驻，停止 / 恢复、配置更新、日志查看都通过 IPC 完成，**不会反复加载/卸载 DLL**；
+- Hook 注入一次后常驻，停止 / 恢复、配置更新、日志查看都通过 IPC 完成，**常驻期间不会反复加载/卸载 DLL**；需要彻底清理时可显式安全卸载，之后仍可重新注入；
 - PProxy 重启后通过探测各进程的 Hook 管道自动重新接入常驻 Hook。
 
 ## 3. 注入、IPC 与生命周期
 
-### 3.1 注入（只注入一次）
+### 3.1 注入（常驻期间只注入一次）
 
 `inject_dll_with_helper(pid, dll_path, wow64_helper)`：
 1. 校验非自身进程；`IsWow64Process2` 判断目标架构；
@@ -56,7 +56,7 @@ pproxy_hook.dll
 
 每个已注入进程由 Hook 提供两条字节模式命名管道（Hook 侧同步句柄、每连接独立线程；PProxy 侧重叠 I/O + 超时）：
 
-- `\\.\pipe\pproxy-<pid>-cmd`：PProxy → Hook，`Init { config }` / `Update { config }` / `Disable`
+- `\\.\pipe\pproxy-<pid>-cmd`：PProxy → Hook，`Init { config }` / `Update { config }` / `Disable` / `Unload`
 - `\\.\pipe\pproxy-<pid>-evt`：Hook → PProxy，`Hello { pid, arch, version, enabled, proxy_label }` / `State { enabled, proxy_label }` / `Event { level, category, message }`
 
 为什么分成两条管道：Windows 对同步管道句柄的同一文件对象串行化 I/O；单句柄会在工作线程阻塞读命令时卡住事件写入。Hook 侧事件写入通过有界 `sync_channel` 非阻塞投递，目标线程永远不会因管道 I/O 阻塞；断线期间日志被丢弃。
@@ -77,12 +77,27 @@ pproxy_hook.dll
 4. cmd 管道服务循环处理：
    - `Init` / `Update`：应用配置（`enabled=true`、热更新、重置代理健康状态），回复 `State{enabled:true}` 并记录日志；
    - `Disable`：`enabled=false`、清空当前配置、关闭全部 UDP 会话，回复 `State{enabled:false}`；Hook 保持常驻直通；
+   - `Unload`：进入安全卸载流程（见 3.5）；成功后关闭 cmd 管道并 `FreeLibraryAndExitThread` 卸载自身；若条件不满足则恢复原状态并回复 `State`，继续服务；
    - EOF / 错误：关闭当前连接，重建 cmd 管道等待下一个 PProxy；**不卸载、不改配置**。
-5. 所有 detour 入口先检查 `passthrough()`（TLS 重入保护 + 未启用则直通）与 `current_config()`；Hook 不再调用 `FreeLibraryAndExitThread`，DLL 随目标进程退出由系统卸载。
+5. 所有 detour 入口先检查 `passthrough()`（TLS 重入保护 + 未启用/正在卸载则直通）与 `current_config()`；每个 detour 还持有 `DetourGuard` 统计在途调用数。
+
+### 3.5 安全卸载（Unload）
+
+`Engine::unload_process(pid)` 发送 `Unload` 后轮询 `hook_module_base(pid)` 直到模块消失（超时 15s）。Hook 侧的卸载由同一命令线程完成，步骤：
+
+1. `pause_for_unload()`：设置 `UNLOADING` 原子标志（所有新 detour 立即透传、DNS 不再分配假 IP），保留原配置以便中止恢复；关闭全部 UDP 中继会话；
+2. 等待所有在途 detour 结束（`ACTIVE_DETOURS == 0`）且应用释放全部假 `ADDRINFO`（`dns::outstanding_allocations() == 0`）；若 8s 内未满足，恢复原启用状态与配置、发送 `State` 并在日志说明原因（中止卸载，Hook 继续可用）；
+3. `MinHook::disable_all_hooks()` 还原全部原始 WinSock/DNS 入口（MinHook 内部挂起线程并修正位于被改写区域内的指令指针），随后再次等待在途 detour 归零；
+4. 校验目标进程其他线程：挂起除当前线程与事件线程外的线程，读取线程上下文，确认没有线程 IP 落在 Hook DLL 映像范围内；若发现则恢复线程稍后重试（覆盖 detour 入口序言竞态），超时则恢复 hooks 并中止；挂起期间只做系统调用与栈上存储，避免进程堆锁死锁；
+5. 停止并 join 内部事件线程（`CancelSynchronousIo` 打断阻塞的管道等待）；
+6. `MinHook::uninitialize()` 释放 trampoline；释放 Hook 持有的堆分配（配置、fake-IP 池、DNS/UDP map、事件通道、NBIO map），Drop 所有内部线程句柄；
+7. 回到命令循环关闭 cmd 管道句柄并调用 `FreeLibraryAndExitThread` 卸载 DLL。此后目标进程可再次被 `LoadLibraryW` 注入并重新开始完整生命周期（MinHook 与全部静态状态都是新实例）。
+
+已卸载的 PID 会被引擎加入 `suppressed`（pid → exe 名）直到进程退出、用户手动注入（`inject_process`）或规则被显式重新应用（`apply_rule_now`），避免匹配自动注入规则的进程在卸载完成后立刻被 watcher 重新注入；同 exe 新启动的进程不受影响。卸载不迁移已建立的 TCP 连接（仍连向上游代理直至关闭）。
 
 ### 3.4 注入器会话与关闭
 
-- `SessionInfo.state`：`Connecting` / `Active` / `Disabled` / `Failed`；`Disabled` 表示 Hook 常驻且 IPC 已连接但代理暂停，仍保留在 sessions 中，UI 显示「未代理」，点击「代理」直接通过现有 cmd 管道发送 `Init` 重新启用。
+- `SessionInfo.state`：`Connecting` / `Active` / `Disabled` / `Unloading` / `Failed`；`Disabled` 表示 Hook 常驻且 IPC 已连接但代理暂停，仍保留在 sessions 中，UI 显示「已注入·暂停」，点击「代理」直接通过现有 cmd 管道发送 `Init` 重新启用；`Unloading` 表示正在执行安全卸载，UI 显示「卸载中」并禁用/替换操作按钮。
 - `Engine::stop_process`：发送 `Disable` 并等待 `State{enabled:false}`（最多 2s）后返回，不卸载 DLL。
 - `Engine::shutdown`：停止 watcher、设置 `shutting_down`、关闭所有客户端管道并 join 会话线程；**不发送 `Disable`**，常驻 Hook 保留当前配置，供下次启动的 PProxy 重新连接。
 - `Engine::refresh_processes` 使用可复用 `ProcessCache`：每秒扫描只对新增 PID 调用 `OpenProcess` / `QueryFullProcessImageNameW` / `IsWow64Process2`，同名存活 PID 复用 path / arch；路径查询默认使用栈上 2 KiB 缓冲，超长路径才回退 64 KiB 堆缓冲。
@@ -143,7 +158,7 @@ pproxy_hook.dll
 
 - 单实体 `PProxyApp`（`crates/pproxy-app/src/app.rs`），页面渲染拆分在 `pages/` 下
 - 每 350ms 轮询引擎快照（进程缓存、会话、日志增量、配置），仅在变化时 `cx.notify()`；启动后首次快照期间以 40ms / 80ms 快速轮询
-- **进程列表性能与分组**：`uniform_list` 虚拟化，只构建/布局可见行；纯逻辑模块 `process_view`（有单元测试）按搜索 / 仅已代理筛选并缓存 `filtered_groups`；同可执行文件名的进程合并为一个 `ProcessGroup` 行（显示实例数），点击行或「查看」打开实例二级列表（单实例代理/停止 + 全部代理/全部停止）；列表右侧叠加常显 `Scrollbar`（`ScrollbarMode::Always`），滚轮与拖动共用 `UniformListScrollHandle`
+- **进程列表性能与分组**：`uniform_list` 虚拟化，只构建/布局可见行；纯逻辑模块 `process_view`（有单元测试）按搜索 / 仅已代理筛选并缓存 `filtered_groups`；同可执行文件名的进程合并为一个 `ProcessGroup` 行（显示实例数、已注入/已代理聚合状态），点击行或「查看」打开实例二级列表（单实例代理/停止/卸载 + 全部代理/全部停止/全部卸载）；列表右侧叠加常显 `Scrollbar`（`ScrollbarMode::Always`），滚轮与拖动共用 `UniformListScrollHandle`。进程行明确标记 `未注入 / 已注入·暂停 / 已代理 / 连接中 / 卸载中 / 异常`，底部统计已注入与已代理数量并提供「卸载全部」按钮
 - **规则页**：独立「规则」页（`pages/rules.rs`）列出全部 exe→出口规则、运行/已代理统计、自动注入开关与删除；「新建规则」弹窗可输入未运行的 exe 名并选择出口，保存时 `parse_rule_name` 校验为裸文件名；若全局自动注入关闭会显示提示横幅。规则只匹配 exe 本身，不继承子进程
 - **窗口**：默认 16:9（1152×648，按主屏工作区等比缩放以适配高 DPI 小屏），最小尺寸 820×460（同样受工作区约束）；GUI 子系统（`#![cfg_attr(not(test), windows_subsystem = "windows")]`），启动无控制台
 - **自绘标题栏**：gpui-component `TitleBar`（`TitleBar::window_options()` + `appears_transparent`），最小化/最大化/关闭走 `WindowControlArea` 命中测试；浅色主题标题栏使用灰色底面 `#e8ecef`（深色 `#0f1114`），根容器 1px 外描边 `#c5ced6` / `#3a424c`，使窗口在白底背景上边界清晰
@@ -165,7 +180,8 @@ pproxy-testkit/tests/e2e.rs
 
 - 所有监听套接字仅绑定回环地址，避免测试触发 Windows 防火墙弹窗；
 - 每个测试独立临时配置目录，`TargetProcess` / `TempDir` / `MockProxy` 的 `Drop` 负责清理；靶机收到 EOF 退出；
-- 代理不可用策略测试使用本机非回环 LAN IP 的未监听端口作为“直连目标”，通过 Hook 日志区分直连回退 / 阻断，并通过同端口重启 MockProxy + 等待 5.3s 冷却验证自动恢复。详细用例见 [TESTING.md](TESTING.md)。
+- 代理不可用策略测试使用本机非回环 LAN IP 的未监听端口作为“直连目标”，通过 Hook 日志区分直连回退 / 阻断，并通过同端口重启 MockProxy + 等待 5.3s 冷却验证自动恢复；
+- 卸载生命周期端到端用例覆盖：活动/暂停状态卸载后模块消失且目标行为恢复、同进程三轮“注入→代理→卸载→再注入”、规则下卸载抑制 watcher 重注、手动注入/规则重应用解除抑制、新进程重新自动注入、多进程 `unload_all`、应用持有假 `ADDRINFO` 时卸载安全中止并在释放后恢复、32 位 WOW64 DLL 卸载。详细用例见 [TESTING.md](TESTING.md)。
 
 ## 8. 发布产物
 
