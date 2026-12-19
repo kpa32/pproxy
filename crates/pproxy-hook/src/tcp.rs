@@ -6,10 +6,9 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use pproxy_core::http::{self, ConnectResponse};
-use pproxy_core::ipc::{EventCategory, LogLevel};
-use pproxy_core::rules::should_bypass;
+use pproxy_core::ipc::{ConnectionProtocol, ConnectionReason, EventCategory, LogLevel};
 use pproxy_core::socks5::{self, Reply, Target};
-use pproxy_core::{ProxyFailurePolicy, ProxyProtocol};
+use pproxy_core::{BypassReason, ProxyFailurePolicy, ProxyProtocol, bypass_reason};
 use windows_sys::Win32::Networking::WinSock::{
     ADDRINFOA, FIONBIO, IPPROTO_TCP, QOS, SD_BOTH, SOCK_STREAM, SOCKADDR, SOCKET,
     SOCKET_ADDRESS_LIST, SOCKET_ERROR, WSABUF, WSAEAFNOSUPPORT, WSAECONNREFUSED, WSAECONNRESET,
@@ -17,6 +16,7 @@ use windows_sys::Win32::Networking::WinSock::{
 };
 use windows_sys::Win32::System::IO::OVERLAPPED;
 
+use crate::connection;
 use crate::dns::service_port;
 use crate::state::{
     HookGuard, ProxyAttemptMode, RuntimeConfig, current_config, in_hook, log_event, passthrough,
@@ -28,7 +28,7 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Route {
-    Bypass,
+    Bypass(BypassReason),
     Proxy(Target),
 }
 
@@ -39,8 +39,8 @@ pub fn route_for_target(target: &Target, cfg: &RuntimeConfig) -> Route {
         Target::Domain(_, _) => Route::Proxy(target.clone()),
         Target::Ip(addr) => {
             let canonical = pproxy_core::rules::canonical_ip(addr.ip());
-            if should_bypass(canonical, cfg.bypass_lan) {
-                return Route::Bypass;
+            if let Some(reason) = bypass_reason(canonical, cfg.bypass_lan, &cfg.bypass_cidrs) {
+                return Route::Bypass(reason);
             }
             if let IpAddr::V4(v4) = canonical
                 && let Some(domain) = pool().lookup(v4)
@@ -478,10 +478,16 @@ pub(crate) unsafe fn connect_via_proxy(
 
     match proxy_attempt_mode(cfg.proxy_failure) {
         ProxyAttemptMode::SkipToBlock => {
+            connection::record_blocked(
+                ConnectionProtocol::Tcp,
+                target,
+                ConnectionReason::ProxyBlocked,
+            );
             sys::set_error(WSAECONNREFUSED);
             return SOCKET_ERROR;
         }
         ProxyAttemptMode::SkipToDirect => {
+            connection::record_direct_fallback(ConnectionProtocol::Tcp, target);
             return unsafe { connect_direct_target(s, target) };
         }
         ProxyAttemptMode::TryProxy => {}
@@ -508,6 +514,16 @@ pub(crate) unsafe fn connect_via_proxy(
                 },
             ),
         );
+        connection::record_failed(
+            ConnectionProtocol::Tcp,
+            target,
+            ConnectionReason::ConnectFailed,
+            tr(
+                "代理地址与套接字地址族不兼容",
+                "Proxy address is incompatible with the socket address family",
+            )
+            .to_string(),
+        );
         sys::set_error(WSAEAFNOSUPPORT);
         return SOCKET_ERROR;
     };
@@ -519,10 +535,16 @@ pub(crate) unsafe fn connect_via_proxy(
         let err = sys::last_error();
         match cfg.proxy_failure {
             ProxyFailurePolicy::Direct => {
+                connection::record_direct_fallback(ConnectionProtocol::Tcp, target);
                 // A failed connect leaves the socket reusable on Windows.
                 return unsafe { fallback_direct(s, target, cfg, err) };
             }
             ProxyFailurePolicy::Block => {
+                connection::record_blocked(
+                    ConnectionProtocol::Tcp,
+                    target,
+                    ConnectionReason::ProxyBlocked,
+                );
                 if record_proxy_failure() {
                     log_event(
                         LogLevel::Warn,
@@ -577,6 +599,12 @@ pub(crate) unsafe fn connect_via_proxy(
                 err.describe()
             ),
         );
+        connection::record_failed(
+            ConnectionProtocol::Tcp,
+            target,
+            ConnectionReason::HandshakeFailed,
+            err.describe(),
+        );
         return SOCKET_ERROR;
     }
     if record_proxy_success() {
@@ -598,6 +626,7 @@ pub(crate) unsafe fn connect_via_proxy(
             cfg.protocol.label()
         ),
     );
+    connection::track_tcp(s, target, &cfg.proxy_label);
     0
 }
 
@@ -705,7 +734,10 @@ unsafe fn fill_connect_outputs(
 unsafe fn connect_hostname(s: SOCKET, host: &str, port: u16, cfg: &RuntimeConfig) -> Option<i32> {
     let target = host_to_target(host, port);
     match route_for_target(&target, cfg) {
-        Route::Bypass => None,
+        Route::Bypass(reason) => {
+            connection::record_bypass(ConnectionProtocol::Tcp, &target, reason);
+            None
+        }
         Route::Proxy(mapped) => {
             let family = unsafe { socket_family_of(s) };
             Some(unsafe { connect_via_proxy(s, &mapped, cfg, family) })
@@ -742,7 +774,10 @@ pub unsafe extern "system" fn connect_detour(
         return unsafe { crate::udp::connect_dgram(s, name, namelen, &target, family, &cfg) };
     }
     match route_for_target(&target, &cfg) {
-        Route::Bypass => unsafe { (originals.connect)(s, name, namelen) },
+        Route::Bypass(reason) => {
+            connection::record_bypass(ConnectionProtocol::Tcp, &target, reason);
+            unsafe { (originals.connect)(s, name, namelen) }
+        }
         Route::Proxy(mapped) => unsafe { connect_via_proxy(s, &mapped, &cfg, family) },
     }
 }
@@ -779,7 +814,10 @@ pub unsafe extern "system" fn wsa_connect_detour(
         return unsafe { crate::udp::connect_dgram(s, name, namelen, &target, family, &cfg) };
     }
     match route_for_target(&target, &cfg) {
-        Route::Bypass => call_original(),
+        Route::Bypass(reason) => {
+            connection::record_bypass(ConnectionProtocol::Tcp, &target, reason);
+            call_original()
+        }
         Route::Proxy(mapped) => unsafe { connect_via_proxy(s, &mapped, &cfg, family) },
     }
 }
@@ -971,7 +1009,10 @@ pub unsafe extern "system" fn wsa_connect_by_list_detour(
             continue;
         };
         match route_for_target(&target, &cfg) {
-            Route::Bypass => return call_original(),
+            Route::Bypass(reason) => {
+                connection::record_bypass(ConnectionProtocol::Tcp, &target, reason);
+                return call_original();
+            }
             Route::Proxy(mapped) => {
                 let rc = unsafe { connect_via_proxy(s, &mapped, &cfg, family) };
                 if rc == 0 {
@@ -1033,7 +1074,10 @@ pub unsafe extern "system" fn connect_ex_detour(
         return call_original();
     };
     match route_for_target(&target, &cfg) {
-        Route::Bypass => call_original(),
+        Route::Bypass(reason) => {
+            connection::record_bypass(ConnectionProtocol::Tcp, &target, reason);
+            call_original()
+        }
         Route::Proxy(mapped) => {
             let rc = unsafe { connect_via_proxy(s, &mapped, &cfg, family) };
             if rc != 0 {
@@ -1060,6 +1104,7 @@ pub unsafe extern "system" fn connect_ex_detour(
                     return 0;
                 }
                 total_sent = send_data_length;
+                connection::add_tx(s, send_data_length as u64);
             }
             if !bytes_sent.is_null() {
                 unsafe { *bytes_sent = total_sent };
@@ -1112,6 +1157,7 @@ mod tests {
             remote_dns: true,
             proxy_udp: true,
             bypass_lan,
+            bypass_cidrs: pproxy_core::default_bypass_cidrs(),
             proxy_failure: pproxy_core::ProxyFailurePolicy::Block,
         }
     }
@@ -1142,11 +1188,49 @@ mod tests {
     fn routes_loopback_and_lan_to_bypass() {
         let c = cfg(true);
         let loopback = Target::Ip("127.0.0.1:8080".parse().unwrap());
-        assert_eq!(route_for_target(&loopback, &c), Route::Bypass);
+        assert_eq!(
+            route_for_target(&loopback, &c),
+            Route::Bypass(BypassReason::Loopback)
+        );
         let lan = Target::Ip("192.168.1.20:445".parse().unwrap());
-        assert_eq!(route_for_target(&lan, &c), Route::Bypass);
+        assert_eq!(
+            route_for_target(&lan, &c),
+            Route::Bypass(BypassReason::Cidr)
+        );
         let lan_off = cfg(false);
         assert_eq!(route_for_target(&lan, &lan_off), Route::Proxy(lan.clone()));
+    }
+
+    #[test]
+    fn custom_bypass_cidrs_override_default_lan_ranges() {
+        let mut c = cfg(true);
+        c.bypass_cidrs = vec!["192.168.50.0/24".parse().unwrap()];
+        let office = Target::Ip("192.168.50.10:445".parse().unwrap());
+        assert_eq!(
+            route_for_target(&office, &c),
+            Route::Bypass(BypassReason::Cidr)
+        );
+        let other_lan = Target::Ip("192.168.1.20:445".parse().unwrap());
+        assert_eq!(
+            route_for_target(&other_lan, &c),
+            Route::Proxy(other_lan.clone())
+        );
+        // Empty list proxies all non-loopback traffic when enabled.
+        c.bypass_cidrs.clear();
+        assert_eq!(
+            route_for_target(&other_lan, &c),
+            Route::Proxy(other_lan.clone())
+        );
+        let public = Target::Ip("93.184.216.34:443".parse().unwrap());
+        assert_eq!(route_for_target(&public, &c), Route::Proxy(public.clone()));
+        assert_eq!(
+            route_for_target(&loopback_target(), &c),
+            Route::Bypass(BypassReason::Loopback)
+        );
+    }
+
+    fn loopback_target() -> Target {
+        Target::Ip("127.0.0.1:8080".parse().unwrap())
     }
 
     #[test]

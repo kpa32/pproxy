@@ -4,6 +4,7 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod app;
+mod connection_view;
 mod i18n;
 mod icons;
 mod pages;

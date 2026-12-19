@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use pproxy_core::fakeip::FakeIpPool;
 use pproxy_core::i18n::t;
 use pproxy_core::ipc::{EventCategory, HookConfig, HookMessage, LogLevel};
-use pproxy_core::{Language, ProxyFailurePolicy, ProxyProtocol};
+use pproxy_core::{Cidr, Language, ProxyFailurePolicy, ProxyProtocol, parse_cidrs};
 
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {
@@ -29,6 +29,7 @@ pub struct RuntimeConfig {
     pub remote_dns: bool,
     pub proxy_udp: bool,
     pub bypass_lan: bool,
+    pub bypass_cidrs: Vec<Cidr>,
     pub proxy_failure: ProxyFailurePolicy,
 }
 
@@ -49,6 +50,7 @@ impl From<HookConfig> for RuntimeConfig {
             remote_dns: cfg.remote_dns,
             proxy_udp: cfg.proxy_udp,
             bypass_lan: cfg.bypass_lan,
+            bypass_cidrs: parse_cidrs(&cfg.bypass_cidrs),
             proxy_failure: cfg.proxy_failure,
         }
     }
@@ -363,5 +365,6 @@ pub fn cleanup_before_unload() {
     if let Some(pool) = POOL.get() {
         pool.clear();
     }
+    crate::connection::clear();
     reset_proxy_health();
 }

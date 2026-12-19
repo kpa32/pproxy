@@ -13,6 +13,9 @@
 //!                                              step is driven by a `go` line and
 //!                                              prints `RESULT<n>` followed by a new
 //!                                              `READY` barrier
+//!   hold tcp <host> <port>                     connect + echo "ping", then keep the
+//!                                              TCP connection open until a second
+//!                                              `go` line closes it (monitor tests)
 //!   dns-hold <host>                            holds a raw getaddrinfo result until
 //!                                              a second `go` frees it (unload tests)
 
@@ -100,6 +103,33 @@ fn run() -> i32 {
             }
             0
         }
+        "hold" => {
+            if args.len() != 4 || args[1] != "tcp" {
+                eprintln!("usage: hold tcp <host> <port>");
+                return 2;
+            }
+            if !wait_go(&mut stdin) {
+                return 1;
+            }
+            let port = args[3].parse::<u16>().unwrap_or(0);
+            match tcp_open_echo(&args[2], port) {
+                Ok(stream) => {
+                    println!("RESULT OK ping");
+                    let _ = std::io::stdout().flush();
+                    // Keep the connection alive until the test sends a second go.
+                    let _ = wait_go(&mut stdin);
+                    drop(stream);
+                    println!("RESULT2 OK closed");
+                    let _ = std::io::stdout().flush();
+                    0
+                }
+                Err(detail) => {
+                    println!("RESULT FAIL {detail}");
+                    let _ = std::io::stdout().flush();
+                    0
+                }
+            }
+        }
         "dns-hold" => {
             if args.len() != 2 {
                 eprintln!("usage: dns-hold <host>");
@@ -168,36 +198,37 @@ fn wait_go(stdin: &mut BufReader<std::io::Stdin>) -> bool {
     }
 }
 
-fn tcp_echo(host: &str, port: u16) -> (bool, String) {
-    let addrs: Vec<SocketAddr> = match (host, port).to_socket_addrs() {
-        Ok(iter) => iter.collect(),
-        Err(err) => return (false, format!("resolve: {err}")),
-    };
+fn tcp_open_echo(host: &str, port: u16) -> Result<TcpStream, String> {
+    let addrs: Vec<SocketAddr> = (host, port)
+        .to_socket_addrs()
+        .map_err(|err| format!("resolve: {err}"))?
+        .collect();
     let Some(addr) = addrs.first().copied() else {
-        return (false, "resolve: no address".into());
+        return Err("resolve: no address".into());
     };
-    let mut stream = match TcpStream::connect_timeout(&addr, Duration::from_secs(3)) {
-        Ok(stream) => stream,
-        Err(err) => return (false, format!("connect: {err}")),
-    };
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
+        .map_err(|err| format!("connect: {err}"))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
-    if let Err(err) = stream.write_all(b"ping") {
-        return (false, format!("write: {err}"));
-    }
-    if let Err(err) = stream.flush() {
-        return (false, format!("flush: {err}"));
-    }
+    stream
+        .write_all(b"ping")
+        .map_err(|err| format!("write: {err}"))?;
+    stream.flush().map_err(|err| format!("flush: {err}"))?;
     let mut buf = [0u8; 4];
-    match stream.read_exact(&mut buf) {
-        Ok(()) => {
-            if &buf == b"ping" {
-                (true, "ping".into())
-            } else {
-                (false, format!("bad echo: {buf:?}"))
-            }
-        }
-        Err(err) => (false, format!("read: {err}")),
+    stream
+        .read_exact(&mut buf)
+        .map_err(|err| format!("read: {err}"))?;
+    if &buf == b"ping" {
+        Ok(stream)
+    } else {
+        Err(format!("bad echo: {buf:?}"))
+    }
+}
+
+fn tcp_echo(host: &str, port: u16) -> (bool, String) {
+    match tcp_open_echo(host, port) {
+        Ok(_stream) => (true, "ping".into()),
+        Err(detail) => (false, detail),
     }
 }
 

@@ -12,8 +12,9 @@ pub mod profile_test;
 pub mod winutil;
 
 pub use engine::{
-    Engine, EngineError, EngineOptions, LOG_CAPACITY, LogEntry, RuleApplyOutcome, SessionInfo,
-    SessionState, UnloadOutcome, build_hook_config,
+    CONNECTION_CAPACITY, ConnectionInfo, ConnectionSnapshot, Engine, EngineError, EngineOptions,
+    LOG_CAPACITY, LogEntry, RuleApplyOutcome, SessionInfo, SessionState, UnloadOutcome,
+    build_hook_config,
 };
 pub use inject::InjectError;
 pub use process::{Arch, ProcessInfo};

@@ -1,13 +1,17 @@
 //! Settings page: appearance, language, traffic switches, process rules and about.
 
+use gpui_kit::assets::IconName;
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::Input;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use pproxy_core::{Language, ProxyFailurePolicy, Settings, ThemePreference};
 use pproxy_injector::process::Arch;
 
-use crate::app::{PProxyApp, hook_dll_available};
+use crate::app::{BypassInputError, PProxyApp, hook_dll_available};
 use crate::i18n::t;
 use crate::theme::Palette;
 use crate::ui;
@@ -338,11 +342,11 @@ impl PProxyApp {
             .child(self.switch_row(
                 ToggleRow {
                     id: "bypass-lan",
-                    title: t(lang, "绕过本地与局域网地址", "Bypass local and LAN addresses"),
+                    title: t(lang, "绕过指定内网 / 直连网段", "Bypass configured networks"),
                     desc: t(
                         lang,
-                        "127.0.0.1、192.168.x.x 等地址直接连接，避免破坏本机与内网通信",
-                        "Connect to 127.0.0.1, 192.168.x.x and other private addresses directly",
+                        "开启后，下方直连网段列表中的 IP / CIDR 直接连接；127.0.0.1、::1、localhost 等回环地址始终直连",
+                        "When enabled, IPs/CIDRs in the direct-network list below connect directly; loopback addresses (127.0.0.1, ::1, localhost) are always direct",
                     ),
                     checked: settings.bypass_lan,
                 },
@@ -350,6 +354,7 @@ impl PProxyApp {
                 cx,
                 |settings, value| settings.bypass_lan = value,
             ))
+            .child(self.bypass_editor(p, cx))
             .child(divider(p))
             .child(self.switch_row(
                 ToggleRow {
@@ -381,6 +386,125 @@ impl PProxyApp {
                 p,
             ))
             .child(rows)
+    }
+
+    fn bypass_editor(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let lang = self.lang();
+        let settings = &self.config.settings;
+        let input = Input::new(&self.bypass_input).w(px(250.)).small();
+        let add_btn = Button::new("bypass-add")
+            .primary()
+            .small()
+            .label(t(lang, "添加", "Add"))
+            .on_click(cx.listener(|this, _, window, cx| this.add_bypass_cidr(window, cx)));
+        let reset_btn = Button::new("bypass-reset")
+            .outline()
+            .small()
+            .label(t(lang, "恢复默认", "Reset defaults"))
+            .on_click(cx.listener(|this, _, window, cx| this.reset_bypass_cidrs(window, cx)));
+
+        let error_text: Option<&'static str> = self.bypass_error.map(|err| match err {
+            BypassInputError::Empty => t(lang, "请输入 IP 或 CIDR", "Enter an IP address or CIDR"),
+            BypassInputError::InvalidAddress => t(lang, "IP 地址格式无效", "Invalid IP address"),
+            BypassInputError::InvalidPrefix => t(
+                lang,
+                "前缀长度无效（IPv4 0-32，IPv6 0-128）",
+                "Invalid prefix length (IPv4 0-32, IPv6 0-128)",
+            ),
+            BypassInputError::Duplicate => t(
+                lang,
+                "该网段已在列表中",
+                "This network is already in the list",
+            ),
+            BypassInputError::Limit => {
+                t(lang, "直连网段最多 256 条", "At most 256 direct networks")
+            }
+        });
+
+        let mut rows: Vec<AnyElement> = Vec::new();
+        for (index, cidr) in settings.bypass_cidrs.iter().enumerate() {
+            let remove = Button::new(ElementId::Name(format!("bypass-del-{index}").into()))
+                .ghost()
+                .small()
+                .icon(Icon::new(IconName::Close))
+                .tooltip(t(lang, "移除", "Remove"))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.remove_bypass_cidr(index, window, cx);
+                }));
+            rows.push(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .px(px(10.))
+                    .py(px(4.))
+                    .rounded(px(6.))
+                    .bg(p.field)
+                    .border_1()
+                    .border_color(p.border)
+                    .child(
+                        div()
+                            .font_family(p.mono_font.clone())
+                            .text_size(px(12.))
+                            .text_color(p.fg)
+                            .child(cidr.clone()),
+                    )
+                    .child(remove)
+                    .into_any_element(),
+            );
+        }
+
+        let list: AnyElement = if settings.bypass_cidrs.is_empty() {
+            div()
+                .text_size(px(11.5))
+                .text_color(p.muted_fg)
+                .py(px(4.))
+                .child(t(
+                    lang,
+                    "列表为空：仅固定的回环/特殊地址直连，其余全部走代理",
+                    "List is empty: only fixed loopback/special addresses are direct; everything else uses the proxy",
+                ))
+                .into_any_element()
+        } else {
+            v_flex().gap(px(4.)).children(rows).into_any_element()
+        };
+
+        v_flex()
+            .w_full()
+            .gap(px(7.))
+            .pl(px(2.))
+            .pb(px(8.))
+            .child(div().text_size(px(11.5)).text_color(p.muted_fg).child(t(
+                lang,
+                "直连网段（单个 IP 或 CIDR，IPv4 / IPv6）",
+                "Direct networks (single IP or CIDR, IPv4 / IPv6)",
+            )))
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(input)
+                    .child(add_btn)
+                    .child(reset_btn),
+            )
+            .when_some(error_text, |el, message| {
+                el.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(p.danger)
+                        .child(message),
+                )
+            })
+            .when(!settings.bypass_lan, |el| {
+                el.child(div().text_size(px(11.5)).text_color(p.warning).child(t(
+                    lang,
+                    "当前「绕过指定内网 / 直连网段」开关已关闭，下方列表不会生效。",
+                    "The bypass switch is off, so the list below is not applied.",
+                )))
+            })
+            .child(list)
     }
 
     fn card_about(&self, p: &Palette) -> Div {

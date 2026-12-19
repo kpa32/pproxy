@@ -21,10 +21,15 @@ pub use config::{
 };
 pub use fakeip::{FAKE_IP_NETWORK, FakeIpPool, is_fake_ip};
 pub use ipc::{
-    EventCategory, HookConfig, HookMessage, InjectorMessage, LogLevel, command_pipe_name,
-    decode_frame_bytes, encode_frame, event_pipe_name, read_frame, write_frame,
+    ConnectionProtocol, ConnectionReason, ConnectionRoute, EventCategory, HookConfig, HookMessage,
+    InjectorMessage, LogLevel, command_pipe_name, decode_frame_bytes, encode_frame,
+    event_pipe_name, read_frame, write_frame,
 };
-pub use rules::{normalize_process_name, should_bypass};
+pub use rules::{
+    BypassReason, Cidr, CidrParseError, DEFAULT_BYPASS_CIDRS, bypass_reason, canonical_ip,
+    default_bypass_cidrs, default_bypass_cidrs_strings, is_always_direct, normalize_process_name,
+    parse_cidrs, should_bypass, should_bypass_with,
+};
 pub use socks5::Target;
 pub use store::{ConfigStore, StoreError};
 

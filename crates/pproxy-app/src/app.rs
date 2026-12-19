@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Sizable as _;
@@ -15,11 +15,16 @@ use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use pproxy_core::{
-    Config, Language, LogLevel, ProxyProfile, ProxyProtocol, Settings, ThemePreference,
+    Cidr, CidrParseError, Config, ConnectionRoute, Language, LogLevel, ProxyProfile, ProxyProtocol,
+    Settings, ThemePreference, default_bypass_cidrs_strings,
 };
 use pproxy_injector::process::Arch;
-use pproxy_injector::{Engine, LogEntry, ProcessInfo, RuleApplyOutcome, SessionInfo};
+use pproxy_injector::{
+    ConnectionInfo, ConnectionSnapshot, Engine, LogEntry, ProcessInfo, RuleApplyOutcome,
+    SessionInfo,
+};
 
+use crate::connection_view::filter_connections;
 use crate::i18n::{t, tf};
 use crate::process_view::{ProcessGroup, build_groups, group_key};
 use crate::theme::{Palette, apply_theme, with_alpha};
@@ -28,6 +33,7 @@ use crate::tray::TrayHandle;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum NavPage {
     Processes,
+    Connections,
     Rules,
     Proxies,
     Logs,
@@ -35,8 +41,9 @@ pub enum NavPage {
 }
 
 impl NavPage {
-    pub const ALL: [NavPage; 5] = [
+    pub const ALL: [NavPage; 6] = [
         NavPage::Processes,
+        NavPage::Connections,
         NavPage::Rules,
         NavPage::Proxies,
         NavPage::Logs,
@@ -46,6 +53,7 @@ impl NavPage {
     pub fn label(self, lang: Language) -> &'static str {
         match self {
             Self::Processes => t(lang, "进程", "Processes"),
+            Self::Connections => t(lang, "连接", "Connections"),
             Self::Rules => t(lang, "规则", "Rules"),
             Self::Proxies => t(lang, "出口", "Proxies"),
             Self::Logs => t(lang, "日志", "Logs"),
@@ -56,12 +64,22 @@ impl NavPage {
     pub fn icon(self) -> IconName {
         match self {
             Self::Processes => IconName::Cpu,
+            Self::Connections => IconName::Activity,
             Self::Rules => IconName::ListChecks,
             Self::Proxies => IconName::Globe,
             Self::Logs => IconName::FileText,
             Self::Settings => IconName::Settings,
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BypassInputError {
+    Empty,
+    InvalidAddress,
+    InvalidPrefix,
+    Duplicate,
+    Limit,
 }
 
 #[derive(Clone)]
@@ -199,6 +217,21 @@ pub struct PProxyApp {
     pub process_search: Entity<InputState>,
     pub filter_proxied: bool,
     pub logs: LogsState,
+    /// Latest engine connection snapshot and its revision counter.
+    pub connections: ConnectionSnapshot,
+    pub connections_rev: u64,
+    pub filtered_connections: Vec<ConnectionInfo>,
+    pub connections_view_dirty: bool,
+    pub connections_scroll: UniformListScrollHandle,
+    pub connection_search: Entity<InputState>,
+    pub connection_route_filter: Option<ConnectionRoute>,
+    pub connection_active_only: bool,
+    pub connection_rate_up: f64,
+    pub connection_rate_down: f64,
+    pub connection_last_sample: Instant,
+    /// Editable direct-CIDR list input on the Settings page.
+    pub bypass_input: Entity<InputState>,
+    pub bypass_error: Option<BypassInputError>,
     pub probe_states: HashMap<String, ProbeState>,
     pub profile_form: Option<ProfileForm>,
     pub rule_form: Option<RuleForm>,
@@ -228,6 +261,8 @@ impl PProxyApp {
         let injection_failures = engine.injection_failures();
         let initial = engine.logs_since(0);
         let logs = LogsState::new(initial);
+        let connections_rev = engine.connections_revision();
+        let connections = engine.connections_snapshot();
         let lang = config.settings.language;
 
         let process_search = cx.new(|cx| {
@@ -235,6 +270,20 @@ impl PProxyApp {
                 lang,
                 "搜索进程名、PID 或路径",
                 "Search name, PID or path",
+            ))
+        });
+        let connection_search = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t(
+                lang,
+                "搜索进程、PID、目标或出口",
+                "Search process, PID, target or egress",
+            ))
+        });
+        let bypass_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t(
+                lang,
+                "例如 192.168.1.0/24 或 10.8.0.5",
+                "e.g. 192.168.1.0/24 or 10.8.0.5",
             ))
         });
         let mut subscriptions = Vec::new();
@@ -248,6 +297,25 @@ impl PProxyApp {
                 }
             },
         ));
+        subscriptions.push(cx.subscribe(
+            &connection_search,
+            |this, _input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.connections_view_dirty = true;
+                    this.connections_scroll
+                        .scroll_to_item(0, ScrollStrategy::Top);
+                    cx.notify();
+                }
+            },
+        ));
+        subscriptions.push(
+            cx.subscribe(&bypass_input, |this, _input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) && this.bypass_error.is_some() {
+                    this.bypass_error = None;
+                    cx.notify();
+                }
+            }),
+        );
         subscriptions.push(cx.observe_window_appearance(window, |this, window, cx| {
             if this.config.settings.theme == ThemePreference::System {
                 apply_theme(ThemePreference::System, Some(window), cx);
@@ -323,6 +391,19 @@ impl PProxyApp {
             process_search,
             filter_proxied: false,
             logs,
+            connections,
+            connections_rev,
+            filtered_connections: Vec::new(),
+            connections_view_dirty: true,
+            connections_scroll: UniformListScrollHandle::new(),
+            connection_search,
+            connection_route_filter: None,
+            connection_active_only: false,
+            connection_rate_up: 0.0,
+            connection_rate_down: 0.0,
+            connection_last_sample: Instant::now(),
+            bypass_input,
+            bypass_error: None,
             probe_states: HashMap::new(),
             profile_form: None,
             rule_form: None,
@@ -445,6 +526,38 @@ impl PProxyApp {
                 changed = true;
             }
         }
+        let conn_rev = self.engine.connections_revision();
+        if conn_rev != self.connections_rev {
+            let snapshot = self.engine.connections_snapshot();
+            let now = Instant::now();
+            let elapsed = now
+                .duration_since(self.connection_last_sample)
+                .as_secs_f64();
+            if elapsed > 0.05 {
+                let up_delta = snapshot
+                    .total_up_bytes
+                    .saturating_sub(self.connections.total_up_bytes);
+                let down_delta = snapshot
+                    .total_down_bytes
+                    .saturating_sub(self.connections.total_down_bytes);
+                if up_delta > 0 || down_delta > 0 {
+                    self.connection_rate_up = up_delta as f64 / elapsed;
+                    self.connection_rate_down = down_delta as f64 / elapsed;
+                    self.connection_last_sample = now;
+                }
+            }
+            self.connections = snapshot;
+            self.connections_rev = conn_rev;
+            self.connections_view_dirty = true;
+            changed = true;
+        }
+        if (self.connection_rate_up > 0.0 || self.connection_rate_down > 0.0)
+            && self.connection_last_sample.elapsed() >= Duration::from_secs(2)
+        {
+            self.connection_rate_up = 0.0;
+            self.connection_rate_down = 0.0;
+            changed = true;
+        }
         if changed {
             cx.notify();
         }
@@ -468,6 +581,107 @@ impl PProxyApp {
     /// Reset the process list scroll position (used when the filter changes).
     pub fn scroll_process_list_top(&mut self) {
         self.process_scroll.scroll_to_item(0, ScrollStrategy::Top);
+    }
+
+    /// Recompute the filtered connection list from the search text, route
+    /// filter and active-only toggle. Cached until one of the inputs changes.
+    pub fn rebuild_connection_view(&mut self, cx: &mut Context<Self>) {
+        let query = self.connection_search.read(cx).value().to_string();
+        self.filtered_connections = filter_connections(
+            &self.connections.connections,
+            &query,
+            self.connection_route_filter,
+            self.connection_active_only,
+        );
+        self.connections_view_dirty = false;
+    }
+
+    pub fn scroll_connections_top(&mut self) {
+        self.connections_scroll
+            .scroll_to_item(0, ScrollStrategy::Top);
+    }
+
+    pub fn clear_connection_history(&mut self, cx: &mut Context<Self>) {
+        self.engine.clear_connection_history();
+        self.tick(cx);
+        cx.notify();
+    }
+
+    /// Validate and append a CIDR to the configurable bypass list.
+    pub fn add_bypass_cidr(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.bypass_input.read(cx).value().to_string();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            self.bypass_error = Some(BypassInputError::Empty);
+            cx.notify();
+            return;
+        }
+        let cidr = match trimmed.parse::<Cidr>() {
+            Ok(cidr) => cidr,
+            Err(CidrParseError::InvalidAddress) => {
+                self.bypass_error = Some(BypassInputError::InvalidAddress);
+                cx.notify();
+                return;
+            }
+            Err(CidrParseError::InvalidPrefix) => {
+                self.bypass_error = Some(BypassInputError::InvalidPrefix);
+                cx.notify();
+                return;
+            }
+        };
+        let normalized = cidr.to_string();
+        let duplicate =
+            self.config
+                .settings
+                .bypass_cidrs
+                .iter()
+                .any(|item| match item.parse::<Cidr>() {
+                    Ok(existing) => existing == cidr,
+                    Err(_) => item.eq_ignore_ascii_case(&normalized),
+                });
+        if duplicate {
+            self.bypass_error = Some(BypassInputError::Duplicate);
+            cx.notify();
+            return;
+        }
+        if self.config.settings.bypass_cidrs.len() >= 256 {
+            self.bypass_error = Some(BypassInputError::Limit);
+            cx.notify();
+            return;
+        }
+        self.update_settings(window, cx, |settings| {
+            settings.bypass_lan = true;
+            settings.bypass_cidrs.push(normalized.clone());
+        });
+        self.bypass_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.bypass_error = None;
+        cx.notify();
+    }
+
+    pub fn remove_bypass_cidr(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if index >= self.config.settings.bypass_cidrs.len() {
+            return;
+        }
+        self.update_settings(window, cx, |settings| {
+            if index < settings.bypass_cidrs.len() {
+                settings.bypass_cidrs.remove(index);
+            }
+        });
+    }
+
+    pub fn reset_bypass_cidrs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.update_settings(window, cx, |settings| {
+            settings.bypass_lan = true;
+            settings.bypass_cidrs = default_bypass_cidrs_strings();
+        });
+        self.bypass_error = None;
+        cx.notify();
     }
 
     pub fn resolve_profile_for(&self, process_name: &str) -> Option<ProxyProfile> {
@@ -1601,6 +1815,28 @@ impl PProxyApp {
                             cx,
                         );
                     });
+                    self.connection_search.update(cx, |input, cx| {
+                        input.set_placeholder(
+                            t(
+                                lang,
+                                "搜索进程、PID、目标或出口",
+                                "Search process, PID, target or egress",
+                            ),
+                            window,
+                            cx,
+                        );
+                    });
+                    self.bypass_input.update(cx, |input, cx| {
+                        input.set_placeholder(
+                            t(
+                                lang,
+                                "例如 192.168.1.0/24 或 10.8.0.5",
+                                "e.g. 192.168.1.0/24 or 10.8.0.5",
+                            ),
+                            window,
+                            cx,
+                        );
+                    });
                     if let Some(tray) = &self.tray {
                         tray.set_language(lang);
                     }
@@ -1988,6 +2224,7 @@ impl PProxyApp {
     fn render_page(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         match self.nav {
             NavPage::Processes => self.render_processes(p, cx).into_any_element(),
+            NavPage::Connections => self.render_connections(p, cx).into_any_element(),
             NavPage::Rules => self.render_rules(p, cx).into_any_element(),
             NavPage::Proxies => self.render_proxies(p, cx).into_any_element(),
             NavPage::Logs => self.render_logs(p, cx).into_any_element(),

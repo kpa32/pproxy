@@ -9,7 +9,10 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::time::Duration;
 
-use pproxy_core::{ProxyFailurePolicy, ProxyProfile, ProxyProtocol};
+use pproxy_core::{
+    ConnectionProtocol, ConnectionReason, ConnectionRoute, ProxyFailurePolicy, ProxyProfile,
+    ProxyProtocol,
+};
 use pproxy_injector::process::{Arch, hook_module_base, module_base, process_info};
 use pproxy_injector::{Engine, EngineOptions, SessionState};
 use pproxy_testkit::harness::{
@@ -1928,4 +1931,336 @@ fn profile_probe_works_for_socks5_and_http() {
         ),
         "unexpected error: {err:?}"
     );
+}
+
+#[test]
+fn connection_monitor_tracks_active_tcp_connection_and_bytes() {
+    let dir = TempDir::new("conn-monitor-tcp");
+    let mock = MockProxy::start(MockConfig::default()).unwrap();
+    let engine = engine_with(&dir, false);
+    let profile_id = add_socks5(&engine, &mock, "", "");
+    let mut target = TargetProcess::spawn(
+        Path::new(target_exe()),
+        &["hold", "tcp", "conn-monitor.example", "9001"],
+    )
+    .unwrap();
+    target.expect_line(READY_TIMEOUT, "READY").unwrap();
+    let pid = target.pid();
+    engine.inject_process(pid, &profile_id).unwrap();
+    wait_active(&engine, pid).unwrap();
+
+    target.send_line("go").unwrap();
+    let result = target.next_line(RESULT_TIMEOUT).unwrap();
+    assert!(
+        result.starts_with("RESULT OK"),
+        "unexpected result: {result}\nlogs:\n{:#?}",
+        engine.logs_since(0)
+    );
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            let snap = engine.connections_snapshot();
+            let row = snap.connections.iter().find(|row| {
+                row.pid == pid
+                    && row.protocol == ConnectionProtocol::Tcp
+                    && row.target == "conn-monitor.example"
+                    && row.port == 9001
+            });
+            row.is_some_and(|row| {
+                row.active
+                    && row.route == ConnectionRoute::Proxy
+                    && row.egress == "mock-socks5"
+                    && row.up_bytes >= 4
+                    && row.down_bytes >= 4
+            }) && snap.active_proxied >= 1
+                && snap.total_up_bytes >= 4
+                && snap.total_down_bytes >= 4
+        }),
+        "active connection snapshot: {:#?}\nlogs:\n{:#?}",
+        engine.connections_snapshot(),
+        engine.logs_since(0)
+    );
+
+    // Closing the application socket must emit a final closed row while the
+    // bytes remain visible and active counters drop to zero.
+    target.send_line("go").unwrap();
+    target
+        .expect_line(RESULT_TIMEOUT, "RESULT2 OK closed")
+        .unwrap();
+    let status = target.wait_exit(Duration::from_secs(5)).unwrap();
+    assert!(status.success());
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            let snap = engine.connections_snapshot();
+            let row = snap.connections.iter().find(|row| {
+                row.pid == pid
+                    && row.protocol == ConnectionProtocol::Tcp
+                    && row.target == "conn-monitor.example"
+                    && row.port == 9001
+            });
+            row.is_some_and(|row| !row.active && row.up_bytes >= 4 && row.down_bytes >= 4)
+                && snap.active_proxied == 0
+        }),
+        "closed connection snapshot: {:#?}\nlogs:\n{:#?}",
+        engine.connections_snapshot(),
+        engine.logs_since(0)
+    );
+    let totals = engine.connections_snapshot();
+    let total_up = totals.total_up_bytes;
+    let total_down = totals.total_down_bytes;
+    assert!(total_up >= 4 && total_down >= 4);
+
+    // Clearing history removes rows but keeps cumulative traffic totals.
+    engine.clear_connection_history();
+    let cleared = engine.connections_snapshot();
+    assert!(cleared.connections.iter().all(|row| row.pid != pid));
+    assert_eq!(cleared.total_up_bytes, total_up);
+    assert_eq!(cleared.total_down_bytes, total_down);
+}
+
+#[test]
+fn connection_monitor_replays_active_connection_after_engine_restart() {
+    let dir = TempDir::new("conn-monitor-restart");
+    let mock = MockProxy::start(MockConfig::default()).unwrap();
+    let engine1 = engine_with(&dir, false);
+    let profile_id = add_socks5(&engine1, &mock, "", "");
+    let mut target = TargetProcess::spawn(
+        Path::new(target_exe()),
+        &["hold", "tcp", "conn-replay.example", "9004"],
+    )
+    .unwrap();
+    target.expect_line(READY_TIMEOUT, "READY").unwrap();
+    let pid = target.pid();
+    engine1.inject_process(pid, &profile_id).unwrap();
+    wait_active(&engine1, pid).unwrap();
+    target.send_line("go").unwrap();
+    let result = target.next_line(RESULT_TIMEOUT).unwrap();
+    assert!(
+        result.starts_with("RESULT OK"),
+        "unexpected result: {result}\nlogs:\n{:#?}",
+        engine1.logs_since(0)
+    );
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            engine1
+                .connections_snapshot()
+                .connections
+                .iter()
+                .any(|row| {
+                    row.pid == pid
+                        && row.active
+                        && row.target == "conn-replay.example"
+                        && row.up_bytes >= 4
+                        && row.down_bytes >= 4
+                })
+        }),
+        "initial active snapshot: {:#?}",
+        engine1.connections_snapshot()
+    );
+
+    // PProxy exits while the target keeps its proxied TCP connection open.
+    engine1.shutdown();
+    drop(engine1);
+
+    // A restarted engine reattaches and receives the replayed active row.
+    let engine2 = engine_with(&dir, false);
+    engine2.discover_existing_sessions();
+    wait_active(&engine2, pid).unwrap();
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            engine2
+                .connections_snapshot()
+                .connections
+                .iter()
+                .any(|row| {
+                    row.pid == pid
+                        && row.active
+                        && row.route == ConnectionRoute::Proxy
+                        && row.egress == "mock-socks5"
+                        && row.target == "conn-replay.example"
+                        && row.port == 9004
+                        && row.up_bytes >= 4
+                        && row.down_bytes >= 4
+                })
+        }),
+        "replayed active snapshot: {:#?}\nlogs:\n{:#?}",
+        engine2.connections_snapshot(),
+        engine2.logs_since(0)
+    );
+
+    // Closing the connection after reattach updates the same row.
+    target.send_line("go").unwrap();
+    target
+        .expect_line(RESULT_TIMEOUT, "RESULT2 OK closed")
+        .unwrap();
+    let status = target.wait_exit(Duration::from_secs(5)).unwrap();
+    assert!(status.success());
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            engine2
+                .connections_snapshot()
+                .connections
+                .iter()
+                .any(|row| {
+                    row.pid == pid
+                        && !row.active
+                        && row.target == "conn-replay.example"
+                        && row.up_bytes >= 4
+                        && row.down_bytes >= 4
+                })
+                && engine2.connections_snapshot().active_proxied == 0
+        }),
+        "closed after reattach snapshot: {:#?}\nlogs:\n{:#?}",
+        engine2.connections_snapshot(),
+        engine2.logs_since(0)
+    );
+}
+
+#[test]
+fn connection_monitor_tracks_proxied_udp_session() {
+    let dir = TempDir::new("conn-monitor-udp");
+    let mock = MockProxy::start(MockConfig::default()).unwrap();
+    let engine = engine_with(&dir, false);
+    let profile_id = add_socks5(&engine, &mock, "", "");
+    let mut target = TargetProcess::spawn(
+        Path::new(target_exe()),
+        &["one", "udp", "conn-monitor-udp.example", "9002"],
+    )
+    .unwrap();
+    target.expect_line(READY_TIMEOUT, "READY").unwrap();
+    let pid = target.pid();
+    engine.inject_process(pid, &profile_id).unwrap();
+    wait_active(&engine, pid).unwrap();
+    target.send_line("go").unwrap();
+    let result = target.next_line(RESULT_TIMEOUT).unwrap();
+    assert!(
+        result.starts_with("RESULT OK"),
+        "unexpected result: {result}\nlogs:\n{:#?}",
+        engine.logs_since(0)
+    );
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            let snap = engine.connections_snapshot();
+            let row = snap.connections.iter().find(|row| {
+                row.pid == pid
+                    && row.protocol == ConnectionProtocol::Udp
+                    && row.target == "conn-monitor-udp.example"
+                    && row.port == 9002
+            });
+            row.is_some_and(|row| {
+                row.route == ConnectionRoute::Proxy
+                    && row.egress == "mock-socks5"
+                    && row.up_bytes >= 4
+                    && row.down_bytes >= 4
+            }) && snap.total_up_bytes >= 4
+                && snap.total_down_bytes >= 4
+        }),
+        "UDP connection snapshot: {:#?}\nlogs:\n{:#?}",
+        engine.connections_snapshot(),
+        engine.logs_since(0)
+    );
+    let status = target.wait_exit(Duration::from_secs(5)).unwrap();
+    assert!(status.success());
+}
+
+#[test]
+fn custom_bypass_cidrs_apply_live_without_reinjecting() {
+    let dir = TempDir::new("bypass-cidr");
+    let mock = MockProxy::start(MockConfig::default()).unwrap();
+    let engine = engine_with(&dir, false);
+    let profile_id = add_socks5(&engine, &mock, "", "");
+    let lan = local_lan_ipv4().expect("non-loopback LAN IPv4");
+    let lan_text = lan.to_string();
+    let dest_port = free_port();
+    let dest_port_text = dest_port.to_string();
+    let dest = format!("{lan}:{dest_port}");
+
+    // Start with an empty CIDR list: LAN traffic must go through the proxy.
+    let mut settings = engine.config().settings;
+    settings.bypass_lan = true;
+    settings.bypass_cidrs = Vec::new();
+    engine.set_settings(settings).unwrap();
+
+    let mut target = TargetProcess::spawn(
+        Path::new(target_exe()),
+        &[
+            "multi",
+            "tcp",
+            &lan_text,
+            &dest_port_text,
+            &lan_text,
+            &dest_port_text,
+        ],
+    )
+    .unwrap();
+    target.expect_line(READY_TIMEOUT, "READY").unwrap();
+    let pid = target.pid();
+    engine.inject_process(pid, &profile_id).unwrap();
+    wait_active(&engine, pid).unwrap();
+    let base = module_base(pid, HOOK_MODULE).expect("hook loaded");
+
+    target.send_line("go").unwrap();
+    let result1 = target.next_line(RESULT_TIMEOUT).unwrap();
+    assert!(
+        result1.starts_with("RESULT1 OK"),
+        "empty direct list should proxy LAN target: {result1}\nlogs:\n{:#?}",
+        engine.logs_since(0)
+    );
+    target.expect_line(READY_TIMEOUT, "READY").unwrap();
+    let proxy_event = |events: &[ProxyEvent]| {
+        events
+            .iter()
+            .filter(
+                |event| matches!(event, ProxyEvent::Socks5Connect { target } if target == &dest),
+            )
+            .count()
+    };
+    assert!(
+        wait_until(Duration::from_secs(3), || proxy_event(&mock.events()) == 1),
+        "proxy should have seen the LAN connection: {:?}",
+        mock.events()
+    );
+
+    // Add the exact LAN address to the editable list; the live session must
+    // receive the Update without re-injecting the hook.
+    let exact_cidr = format!("{lan}/32");
+    let mut settings = engine.config().settings;
+    settings.bypass_lan = true;
+    settings.bypass_cidrs = vec![exact_cidr.clone()];
+    engine.set_settings(settings).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+
+    target.send_line("go").unwrap();
+    let result2 = target.next_line(RESULT_TIMEOUT).unwrap();
+    assert!(
+        result2.starts_with("RESULT2 "),
+        "unexpected result2: {result2}\nlogs:\n{:#?}",
+        engine.logs_since(0)
+    );
+    assert_eq!(
+        module_base(pid, HOOK_MODULE),
+        Some(base),
+        "bypass CIDR update must not reload the hook"
+    );
+    assert_eq!(
+        proxy_event(&mock.events()),
+        1,
+        "direct bypass must not contact the proxy again: {:?}",
+        mock.events()
+    );
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            engine.connections_snapshot().connections.iter().any(|row| {
+                row.pid == pid
+                    && row.route == ConnectionRoute::Direct
+                    && row.reason == Some(ConnectionReason::DirectCidr)
+                    && row.target == lan_text
+                    && row.port == dest_port
+            })
+        }),
+        "direct connection row missing: {:#?}",
+        engine.connections_snapshot()
+    );
+    let status = target.wait_exit(Duration::from_secs(5)).unwrap();
+    assert!(status.success());
+    assert_eq!(engine.config().settings.bypass_cidrs, vec![exact_cidr]);
 }

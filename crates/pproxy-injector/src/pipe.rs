@@ -376,6 +376,7 @@ mod tests {
             remote_dns: true,
             proxy_udp: true,
             bypass_lan: true,
+            bypass_cidrs: pproxy_core::default_bypass_cidrs_strings(),
             language: pproxy_core::Language::ZhCn,
             proxy_failure: pproxy_core::ProxyFailurePolicy::Block,
         }

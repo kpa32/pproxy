@@ -56,10 +56,48 @@ pub struct HookConfig {
     pub remote_dns: bool,
     pub proxy_udp: bool,
     pub bypass_lan: bool,
+    /// Direct (bypass) CIDR list; absent in older frames defaults to the
+    /// historical LAN ranges.
+    #[serde(default = "crate::rules::default_bypass_cidrs_strings")]
+    pub bypass_cidrs: Vec<String>,
     #[serde(default)]
     pub language: Language,
     #[serde(default)]
     pub proxy_failure: ProxyFailurePolicy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionProtocol {
+    Tcp,
+    Udp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionRoute {
+    Proxy,
+    Direct,
+    Blocked,
+    Failed,
+}
+
+/// Structured reason for a direct / blocked / failed connection row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionReason {
+    Loopback,
+    SpecialAddress,
+    DirectCidr,
+    FallbackDirect,
+    UdpDisabled,
+    UdpUnsupported,
+    ProxyBlocked,
+    HandshakeFailed,
+    ConnectFailed,
+    SessionEnded,
+    Disabled,
+    ProcessExited,
 }
 
 /// Messages sent from PProxy to the resident hook DLL.
@@ -117,6 +155,40 @@ pub enum HookMessage {
         level: LogLevel,
         category: EventCategory,
         message: String,
+    },
+    /// A proxied TCP/UDP connection has been established.
+    ConnectionOpened {
+        id: u64,
+        protocol: ConnectionProtocol,
+        target: String,
+        port: u16,
+        route: ConnectionRoute,
+        egress: String,
+    },
+    /// Periodic absolute byte counters for an active proxied connection.
+    ConnectionTraffic {
+        id: u64,
+        up_bytes: u64,
+        down_bytes: u64,
+    },
+    /// A proxied connection ended (closed by the app, hook disabled/closed or
+    /// target process exited); carries final absolute counters.
+    ConnectionClosed {
+        id: u64,
+        up_bytes: u64,
+        down_bytes: u64,
+    },
+    /// One-shot non-proxied connection decision (direct bypass / fallback,
+    /// blocked by policy, or failed before establishment).
+    ConnectionEvent {
+        id: u64,
+        protocol: ConnectionProtocol,
+        target: String,
+        port: u16,
+        route: ConnectionRoute,
+        reason: ConnectionReason,
+        #[serde(default)]
+        detail: String,
     },
 }
 
@@ -188,6 +260,7 @@ mod tests {
             remote_dns: true,
             proxy_udp: true,
             bypass_lan: true,
+            bypass_cidrs: vec!["192.168.1.0/24".into(), "10.8.0.0/16".into()],
             language: Language::ZhCn,
             proxy_failure: ProxyFailurePolicy::Block,
         }
@@ -244,6 +317,33 @@ mod tests {
                 category: EventCategory::Tcp,
                 message: "connect example.com:443 via SOCKS5".into(),
             },
+            HookMessage::ConnectionOpened {
+                id: 1,
+                protocol: ConnectionProtocol::Tcp,
+                target: "example.com".into(),
+                port: 443,
+                route: ConnectionRoute::Proxy,
+                egress: "127.0.0.1:7890".into(),
+            },
+            HookMessage::ConnectionTraffic {
+                id: 1,
+                up_bytes: 10,
+                down_bytes: 20,
+            },
+            HookMessage::ConnectionClosed {
+                id: 1,
+                up_bytes: 10,
+                down_bytes: 20,
+            },
+            HookMessage::ConnectionEvent {
+                id: 2,
+                protocol: ConnectionProtocol::Udp,
+                target: "192.168.1.5".into(),
+                port: 53,
+                route: ConnectionRoute::Direct,
+                reason: ConnectionReason::DirectCidr,
+                detail: String::new(),
+            },
         ];
         let mut buf = Vec::new();
         for msg in &msgs {
@@ -254,6 +354,23 @@ mod tests {
             let got: HookMessage = read_frame(&mut reader).unwrap().unwrap();
             assert_eq!(&got, expected);
         }
+    }
+
+    #[test]
+    fn old_hook_config_without_cidrs_defaults_to_standard_ranges() {
+        let json = r#"{
+            "protocol":"socks5",
+            "proxy_addr":"127.0.0.1:7890",
+            "proxy_label":"127.0.0.1:7890",
+            "remote_dns":true,
+            "proxy_udp":true,
+            "bypass_lan":true
+        }"#;
+        let cfg: HookConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            cfg.bypass_cidrs,
+            crate::rules::default_bypass_cidrs_strings()
+        );
     }
 
     #[test]

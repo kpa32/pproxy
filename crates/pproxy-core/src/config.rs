@@ -180,8 +180,13 @@ pub struct Settings {
     pub remote_dns: bool,
     /// Relay UDP datagrams through the proxy (SOCKS5 UDP ASSOCIATE).
     pub proxy_udp: bool,
-    /// Send private/LAN destinations directly instead of through the proxy.
+    /// Enable the configurable direct (bypass) network list. Loopback and
+    /// special-purpose addresses are always direct regardless of this switch.
     pub bypass_lan: bool,
+    /// CIDR networks (e.g. `192.168.1.0/24`) reached directly when
+    /// `bypass_lan` is enabled. Defaults to the standard private/LAN ranges.
+    #[serde(default = "crate::rules::default_bypass_cidrs_strings")]
+    pub bypass_cidrs: Vec<String>,
     /// Automatically inject matching processes as they start.
     pub auto_inject: bool,
 }
@@ -195,6 +200,7 @@ impl Default for Settings {
             remote_dns: true,
             proxy_udp: true,
             bypass_lan: true,
+            bypass_cidrs: crate::rules::default_bypass_cidrs_strings(),
             auto_inject: true,
         }
     }
@@ -396,6 +402,10 @@ mod tests {
         assert!(cfg.settings.remote_dns);
         assert!(cfg.settings.proxy_udp);
         assert!(cfg.settings.bypass_lan);
+        assert_eq!(
+            cfg.settings.bypass_cidrs,
+            crate::rules::default_bypass_cidrs_strings()
+        );
         assert_eq!(cfg.settings.proxy_failure, ProxyFailurePolicy::Block);
         assert_eq!(cfg.settings.language, Language::ZhCn);
     }
@@ -406,6 +416,38 @@ mod tests {
         assert_eq!(cfg.settings.proxy_failure, ProxyFailurePolicy::Block);
         assert_eq!(cfg.settings.language, Language::ZhCn);
         assert!(cfg.settings.remote_dns);
+        assert_eq!(
+            cfg.settings.bypass_cidrs,
+            crate::rules::default_bypass_cidrs_strings()
+        );
+    }
+
+    #[test]
+    fn bypass_cidrs_roundtrip_and_empty_list_is_preserved() {
+        let mut settings = Settings {
+            bypass_lan: true,
+            bypass_cidrs: vec!["192.168.10.0/24".into(), "10.20.0.0/16".into()],
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&settings).unwrap();
+        let back: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.bypass_cidrs, settings.bypass_cidrs);
+
+        settings.bypass_cidrs.clear();
+        let json = serde_json::to_string(&settings).unwrap();
+        let back: Settings = serde_json::from_str(&json).unwrap();
+        assert!(back.bypass_cidrs.is_empty());
+
+        // Legacy config with bypass_lan off keeps the switch but still gets
+        // the default list so re-enabling in the UI starts from sane values.
+        let legacy: Config =
+            serde_json::from_str(r#"{"schema_version":1,"settings":{"bypass_lan":false}}"#)
+                .unwrap();
+        assert!(!legacy.settings.bypass_lan);
+        assert_eq!(
+            legacy.settings.bypass_cidrs,
+            crate::rules::default_bypass_cidrs_strings()
+        );
     }
 
     #[test]

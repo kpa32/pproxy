@@ -12,6 +12,7 @@
 //!    and unloads the DLL so it can be injected again later.
 
 mod api;
+mod connection;
 mod dns;
 mod state;
 mod sys;
@@ -262,6 +263,7 @@ fn run_command_server(pid: u32, event_thread: &mut Option<JoinHandle<()>>) {
                 Ok(Some(InjectorMessage::Disable)) => {
                     hook_state.disable();
                     udp::shutdown_all();
+                    connection::close_all();
                     state::send_message(HookMessage::State {
                         enabled: false,
                         proxy_label: String::new(),
@@ -389,6 +391,8 @@ fn run_event_server_named(name: &str, pid: u32, rx: Receiver<HookMessage>) {
             }
             continue;
         }
+        // Re-announce active connections so a reattached PProxy sees them.
+        connection::replay_active();
         loop {
             if event_stop_requested() {
                 break;
@@ -403,6 +407,7 @@ fn run_event_server_named(name: &str, pid: u32, rx: Receiver<HookMessage>) {
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {
+                    connection::flush_if_due();
                     if event_stop_requested() || !unsafe { client_alive(handle) } {
                         break;
                     }

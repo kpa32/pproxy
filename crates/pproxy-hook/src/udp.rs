@@ -20,6 +20,7 @@ use windows_sys::Win32::Networking::WinSock::{
 };
 use windows_sys::Win32::System::IO::OVERLAPPED;
 
+use crate::connection;
 use crate::state::{
     HookGuard, ProxyAttemptMode, RuntimeConfig, current_config, in_hook, log_event, passthrough,
     pool, proxy_attempt_mode, record_proxy_failure, record_proxy_success, tr, tr_format,
@@ -44,6 +45,7 @@ pub struct UdpSession {
     connected: Mutex<Option<(Target, Target)>>,
     recent: Mutex<VecDeque<RecentDest>>,
     closed: AtomicBool,
+    egress: String,
 }
 
 // Raw socket handles are just integers from Winsock's perspective; all
@@ -242,6 +244,7 @@ unsafe fn create_session(
             connected: Mutex::new(None),
             recent: Mutex::new(VecDeque::new()),
             closed: AtomicBool::new(false),
+            egress: cfg.proxy_label.clone(),
         })),
         Err(err) => {
             unsafe { (originals.closesocket)(control) };
@@ -484,6 +487,8 @@ unsafe fn send_through_session(
         return SOCKET_ERROR;
     }
     record_recent(session, app, wire);
+    connection::track_udp_if_absent(session.app_socket, wire, &session.egress);
+    connection::add_tx(session.app_socket, data.len() as u64);
     data.len() as i32
 }
 
@@ -626,6 +631,7 @@ unsafe fn session_read(
                 }
             }
         }
+        connection::add_rx(session.app_socket, payload.len() as u64);
         return payload.len() as i32;
     }
     sys::set_error(WSAETIMEDOUT);
@@ -708,7 +714,7 @@ pub unsafe fn connect_dgram(
     };
     let call_original = || unsafe { (originals.connect)(s, name, namelen) };
     match tcp::route_for_target(target, cfg) {
-        Route::Bypass => call_original(),
+        Route::Bypass(_) => call_original(),
         Route::Proxy(wire) => {
             if !cfg.proxy_udp {
                 // UDP proxying explicitly disabled by the user.
@@ -728,6 +734,7 @@ pub unsafe fn connect_dgram(
                     *session.connected.lock().unwrap_or_else(|e| e.into_inner()) =
                         Some((target.clone(), wire.clone()));
                     record_recent(&session, target, &wire);
+                    connection::track_udp_if_absent(s, &wire, &cfg.proxy_label);
                     0
                 }
                 UdpDecision::Direct => unsafe { connect_direct_target(s, family, &wire) },
@@ -760,7 +767,11 @@ pub unsafe extern "system" fn sendto_detour(
         return call_original();
     };
     if unsafe { sys::is_datagram_socket(s) } != Some(true) {
-        return call_original();
+        let rc = call_original();
+        if rc > 0 {
+            connection::add_tx(s, rc as u64);
+        }
+        return rc;
     }
     if flags & MSG_PEEK != 0 {
         return call_original();
@@ -774,7 +785,7 @@ pub unsafe extern "system" fn sendto_detour(
             return call_original();
         };
         match tcp::route_for_target(&target, &cfg) {
-            Route::Bypass => call_original(),
+            Route::Bypass(_) => call_original(),
             Route::Proxy(wire) => {
                 if !cfg.proxy_udp {
                     let Some((direct, direct_len)) =
@@ -865,7 +876,11 @@ pub unsafe extern "system" fn send_detour(s: SOCKET, buf: *const u8, len: i32, f
         return call_original();
     }
     if unsafe { sys::is_datagram_socket(s) } != Some(true) {
-        return call_original();
+        let rc = call_original();
+        if rc > 0 {
+            connection::add_tx(s, rc as u64);
+        }
+        return rc;
     }
     if flags & MSG_PEEK != 0 {
         return call_original();
@@ -905,7 +920,11 @@ pub unsafe extern "system" fn recvfrom_detour(
         return call_original();
     }
     if unsafe { sys::is_datagram_socket(s) } != Some(true) {
-        return call_original();
+        let rc = call_original();
+        if rc > 0 {
+            connection::add_rx(s, rc as u64);
+        }
+        return rc;
     }
     let Some(session) = get_session(s) else {
         return call_original();
@@ -928,7 +947,11 @@ pub unsafe extern "system" fn recv_detour(s: SOCKET, buf: *mut u8, len: i32, fla
         return call_original();
     }
     if unsafe { sys::is_datagram_socket(s) } != Some(true) {
-        return call_original();
+        let rc = call_original();
+        if rc > 0 {
+            connection::add_rx(s, rc as u64);
+        }
+        return rc;
     }
     let Some(session) = get_session(s) else {
         return call_original();
@@ -994,7 +1017,7 @@ pub unsafe extern "system" fn wsasendto_detour(
             return call_original();
         };
         match tcp::route_for_target(&target, &cfg) {
-            Route::Bypass => return call_original(),
+            Route::Bypass(_) => return call_original(),
             Route::Proxy(wire) => {
                 if !cfg.proxy_udp {
                     let Some((direct, direct_len)) =
@@ -1135,7 +1158,11 @@ pub unsafe extern "system" fn wsasend_detour(
         return call_original();
     }
     if unsafe { sys::is_datagram_socket(s) } != Some(true) {
-        return call_original();
+        let rc = call_original();
+        if rc == 0 && !bytes_sent.is_null() {
+            connection::add_tx(s, unsafe { *bytes_sent } as u64);
+        }
+        return rc;
     }
     let Some(session) = get_session(s) else {
         return call_original();
@@ -1254,7 +1281,11 @@ pub unsafe extern "system" fn wsarecv_detour(
         return call_original();
     }
     if unsafe { sys::is_datagram_socket(s) } != Some(true) {
-        return call_original();
+        let rc = call_original();
+        if rc == 0 && !bytes_recvd.is_null() {
+            connection::add_rx(s, unsafe { *bytes_recvd } as u64);
+        }
+        return rc;
     }
     if !flags.is_null() && unsafe { *flags } & MSG_PEEK as u32 != 0 {
         return call_original();
@@ -1445,6 +1476,7 @@ pub unsafe extern "system" fn closesocket_detour(s: SOCKET) -> i32 {
         return SOCKET_ERROR;
     };
     if !in_hook() {
+        connection::forget(s);
         let removed = SESSIONS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1496,6 +1528,7 @@ mod tests {
             connected: Mutex::new(None),
             recent: Mutex::new(VecDeque::new()),
             closed: AtomicBool::new(true), // do not touch sockets on drop
+            egress: String::new(),
         };
         record_recent(&session, &app, &wire);
         assert_eq!(visible_source(&session, &wire), app);

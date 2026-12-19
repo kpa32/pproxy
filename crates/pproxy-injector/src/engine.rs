@@ -3,13 +3,16 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use pproxy_core::i18n::t;
-use pproxy_core::ipc::{EventCategory, HookConfig, HookMessage, InjectorMessage, LogLevel};
+use pproxy_core::ipc::{
+    ConnectionProtocol, ConnectionReason, ConnectionRoute, EventCategory, HookConfig, HookMessage,
+    InjectorMessage, LogLevel,
+};
 use pproxy_core::{Config, ConfigStore, Language, ProxyProfile, Settings, now_unix_ms};
 
 use crate::hook_dll::hook_dll_path;
@@ -29,6 +32,8 @@ const AUTO_RETRY_BACKOFF: Duration = Duration::from_secs(8);
 const AUTO_MAX_ATTEMPTS: u32 = 3;
 /// Hook-side unload drain timeout is 8s + 2s + 2s; give it margin.
 const UNLOAD_TIMEOUT: Duration = Duration::from_secs(15);
+/// Maximum connection records (active + recent closed) retained in memory.
+pub const CONNECTION_CAPACITY: usize = 2000;
 
 #[derive(Debug, Clone)]
 pub struct EngineOptions {
@@ -178,6 +183,280 @@ pub struct InjectionFailure {
     pub message: String,
 }
 
+/// One monitored connection row shown on the Connections page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionInfo {
+    /// Engine-local unique row id (monotonic across hook re-injections).
+    pub id: u64,
+    pub pid: u32,
+    pub process_name: String,
+    pub protocol: ConnectionProtocol,
+    pub target: String,
+    pub port: u16,
+    pub route: ConnectionRoute,
+    pub egress: String,
+    /// Structured reason for direct / blocked / failed / forcibly closed rows.
+    pub reason: Option<ConnectionReason>,
+    /// Additional technical detail (e.g. handshake error description).
+    pub detail: String,
+    pub active: bool,
+    pub started_ms: u64,
+    pub ended_ms: Option<u64>,
+    pub up_bytes: u64,
+    pub down_bytes: u64,
+}
+
+/// Immutable snapshot polled by the UI.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConnectionSnapshot {
+    pub connections: Vec<ConnectionInfo>,
+    pub active_proxied: usize,
+    /// Cumulative proxied application bytes since the engine started.
+    pub total_up_bytes: u64,
+    pub total_down_bytes: u64,
+}
+
+struct ConnectionTable {
+    next_id: u64,
+    records: HashMap<u64, ConnectionInfo>,
+    /// Active connection mapping: (pid, hook connection id) -> row id.
+    by_hook_id: HashMap<(u32, u64), u64>,
+    /// Closed row ids in insertion order for FIFO pruning.
+    closed_order: VecDeque<u64>,
+    total_up: u64,
+    total_down: u64,
+}
+
+impl ConnectionTable {
+    fn new() -> Self {
+        Self {
+            next_id: 1,
+            records: HashMap::new(),
+            by_hook_id: HashMap::new(),
+            closed_order: VecDeque::new(),
+            total_up: 0,
+            total_down: 0,
+        }
+    }
+
+    fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    fn prune(&mut self) {
+        while self.records.len() > CONNECTION_CAPACITY {
+            let Some(row_id) = self.closed_order.pop_front() else {
+                break;
+            };
+            if self
+                .records
+                .get(&row_id)
+                .is_some_and(|record| !record.active)
+            {
+                self.records.remove(&row_id);
+            }
+        }
+    }
+
+    fn apply_traffic_totals(&mut self, row_id: u64, up_bytes: u64, down_bytes: u64) -> bool {
+        let Some(record) = self.records.get_mut(&row_id) else {
+            return false;
+        };
+        let up = up_bytes.max(record.up_bytes);
+        let down = down_bytes.max(record.down_bytes);
+        let changed = up != record.up_bytes || down != record.down_bytes;
+        if changed {
+            self.total_up = self.total_up.saturating_add(up - record.up_bytes);
+            self.total_down = self.total_down.saturating_add(down - record.down_bytes);
+            record.up_bytes = up;
+            record.down_bytes = down;
+        }
+        changed
+    }
+
+    /// Apply a hook connection event. Returns true when the visible table or
+    /// traffic totals changed.
+    fn apply(
+        &mut self,
+        pid: u32,
+        process_name: &str,
+        profile_name: &str,
+        msg: HookMessage,
+    ) -> bool {
+        match msg {
+            HookMessage::ConnectionOpened {
+                id,
+                protocol,
+                target,
+                port,
+                route,
+                egress,
+            } => {
+                let row_id = self.alloc_id();
+                let display_egress = if profile_name.is_empty() {
+                    egress
+                } else {
+                    profile_name.to_string()
+                };
+                let record = ConnectionInfo {
+                    id: row_id,
+                    pid,
+                    process_name: process_name.to_string(),
+                    protocol,
+                    target,
+                    port,
+                    route,
+                    egress: display_egress,
+                    reason: None,
+                    detail: String::new(),
+                    active: true,
+                    started_ms: now_unix_ms(),
+                    ended_ms: None,
+                    up_bytes: 0,
+                    down_bytes: 0,
+                };
+                self.records.insert(row_id, record);
+                let replaced_active =
+                    self.by_hook_id
+                        .insert((pid, id), row_id)
+                        .and_then(|old_id| {
+                            let old = self.records.get_mut(&old_id)?;
+                            if old.active {
+                                old.active = false;
+                                old.ended_ms = Some(now_unix_ms());
+                                Some(old_id)
+                            } else {
+                                None
+                            }
+                        });
+                if let Some(old_id) = replaced_active {
+                    self.closed_order.push_back(old_id);
+                }
+                self.prune();
+                true
+            }
+            HookMessage::ConnectionTraffic {
+                id,
+                up_bytes,
+                down_bytes,
+            } => {
+                let Some(&row_id) = self.by_hook_id.get(&(pid, id)) else {
+                    return false;
+                };
+                self.apply_traffic_totals(row_id, up_bytes, down_bytes)
+            }
+            HookMessage::ConnectionClosed {
+                id,
+                up_bytes,
+                down_bytes,
+            } => {
+                let Some(row_id) = self.by_hook_id.remove(&(pid, id)) else {
+                    return false;
+                };
+                let changed = self.apply_traffic_totals(row_id, up_bytes, down_bytes);
+                if let Some(record) = self.records.get_mut(&row_id)
+                    && record.active
+                {
+                    record.active = false;
+                    record.ended_ms = Some(now_unix_ms());
+                    self.closed_order.push_back(row_id);
+                    return true;
+                }
+                changed
+            }
+            HookMessage::ConnectionEvent {
+                protocol,
+                target,
+                port,
+                route,
+                reason,
+                detail,
+                ..
+            } => {
+                let row_id = self.alloc_id();
+                let now = now_unix_ms();
+                let record = ConnectionInfo {
+                    id: row_id,
+                    pid,
+                    process_name: process_name.to_string(),
+                    protocol,
+                    target,
+                    port,
+                    route,
+                    egress: String::new(),
+                    reason: Some(reason),
+                    detail,
+                    active: false,
+                    started_ms: now,
+                    ended_ms: Some(now),
+                    up_bytes: 0,
+                    down_bytes: 0,
+                };
+                self.records.insert(row_id, record);
+                self.closed_order.push_back(row_id);
+                self.prune();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn close_pid(&mut self, pid: u32, reason: ConnectionReason) -> bool {
+        let now = now_unix_ms();
+        let rows: Vec<u64> = self
+            .records
+            .values()
+            .filter(|record| record.pid == pid && record.active)
+            .map(|record| record.id)
+            .collect();
+        if rows.is_empty() {
+            self.by_hook_id.retain(|(p, _), _| *p != pid);
+            return false;
+        }
+        for row_id in rows {
+            if let Some(record) = self.records.get_mut(&row_id) {
+                record.active = false;
+                record.ended_ms = Some(now);
+                if record.reason.is_none() {
+                    record.reason = Some(reason);
+                }
+                self.closed_order.push_back(row_id);
+            }
+        }
+        self.by_hook_id.retain(|(p, _), _| *p != pid);
+        true
+    }
+
+    fn clear_closed(&mut self) -> bool {
+        let before = self.records.len();
+        self.records.retain(|_, record| record.active);
+        self.closed_order.clear();
+        before != self.records.len()
+    }
+
+    fn snapshot(&self) -> ConnectionSnapshot {
+        let mut connections: Vec<ConnectionInfo> = self.records.values().cloned().collect();
+        connections.sort_by(|a, b| {
+            b.active
+                .cmp(&a.active)
+                .then_with(|| b.started_ms.cmp(&a.started_ms))
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        let active_proxied = connections
+            .iter()
+            .filter(|record| record.active && record.route == ConnectionRoute::Proxy)
+            .count();
+        ConnectionSnapshot {
+            connections,
+            active_proxied,
+            total_up_bytes: self.total_up,
+            total_down_bytes: self.total_down,
+        }
+    }
+}
+
 struct Session {
     info: Mutex<SessionInfo>,
     cmd: Mutex<Option<Arc<ConnectedPipe>>>,
@@ -225,6 +504,9 @@ struct EngineInner {
     /// Serializes injection/attach attempts so the watcher and explicit UI
     /// actions never inject the same process concurrently.
     inject_lock: Mutex<()>,
+    /// Live and recent connection rows plus cumulative proxied traffic.
+    connections: Mutex<ConnectionTable>,
+    connections_rev: AtomicU64,
 }
 
 /// Public handle for the running engine. Dropping it cleanly stops all
@@ -263,6 +545,8 @@ impl Engine {
             suppressed: Mutex::new(HashMap::new()),
             inject_failures: Mutex::new(HashMap::new()),
             inject_lock: Mutex::new(()),
+            connections: Mutex::new(ConnectionTable::new()),
+            connections_rev: AtomicU64::new(0),
             options,
         });
         if let Some(warning) = warning {
@@ -519,6 +803,22 @@ impl Engine {
     pub fn clear_logs(&self) {
         let mut ring = self.inner.logs.lock().unwrap_or_else(|e| e.into_inner());
         ring.entries.clear();
+    }
+
+    /// Monotonic revision bumped whenever connection rows or traffic totals
+    /// change; the UI polls this cheaply before cloning a snapshot.
+    pub fn connections_revision(&self) -> u64 {
+        self.inner.connections_rev.load(Ordering::Acquire)
+    }
+
+    pub fn connections_snapshot(&self) -> ConnectionSnapshot {
+        self.inner.connections_snapshot()
+    }
+
+    /// Remove closed connection rows while keeping active ones and the
+    /// cumulative traffic totals.
+    pub fn clear_connection_history(&self) {
+        self.inner.clear_connection_history();
     }
 
     pub fn log_message(
@@ -920,6 +1220,7 @@ impl EngineInner {
         let hook_changed = cfg.settings.remote_dns != settings.remote_dns
             || cfg.settings.proxy_udp != settings.proxy_udp
             || cfg.settings.bypass_lan != settings.bypass_lan
+            || cfg.settings.bypass_cidrs != settings.bypass_cidrs
             || cfg.settings.proxy_failure != settings.proxy_failure
             || cfg.settings.language != settings.language;
         cfg.settings = settings;
@@ -1484,6 +1785,50 @@ impl EngineInner {
             && Arc::ptr_eq(current, session)
         {
             map.remove(&pid);
+            drop(map);
+            self.close_connections_for_pid(pid, ConnectionReason::SessionEnded);
+        }
+    }
+
+    fn apply_connection_message(
+        &self,
+        pid: u32,
+        process_name: &str,
+        profile_name: &str,
+        msg: HookMessage,
+    ) -> bool {
+        let changed = {
+            let mut table = self.connections.lock().unwrap_or_else(|e| e.into_inner());
+            table.apply(pid, process_name, profile_name, msg)
+        };
+        if changed {
+            self.connections_rev.fetch_add(1, Ordering::Release);
+        }
+        changed
+    }
+
+    fn close_connections_for_pid(&self, pid: u32, reason: ConnectionReason) {
+        let changed = {
+            let mut table = self.connections.lock().unwrap_or_else(|e| e.into_inner());
+            table.close_pid(pid, reason)
+        };
+        if changed {
+            self.connections_rev.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    fn connections_snapshot(&self) -> ConnectionSnapshot {
+        let table = self.connections.lock().unwrap_or_else(|e| e.into_inner());
+        table.snapshot()
+    }
+
+    fn clear_connection_history(&self) {
+        let changed = {
+            let mut table = self.connections.lock().unwrap_or_else(|e| e.into_inner());
+            table.clear_closed()
+        };
+        if changed {
+            self.connections_rev.fetch_add(1, Ordering::Release);
         }
     }
 
@@ -1538,6 +1883,9 @@ impl EngineInner {
                     }
                 }
                 Ok(ReadOutcome::Message(HookMessage::State { enabled, .. })) => {
+                    if !enabled {
+                        self.close_connections_for_pid(pid, ConnectionReason::Disabled);
+                    }
                     session.set_state(if enabled {
                         SessionState::Active
                     } else {
@@ -1551,11 +1899,21 @@ impl EngineInner {
                 })) => {
                     self.push_log(level, category, Some(pid), Some(&process_name), message);
                 }
+                Ok(ReadOutcome::Message(msg)) => {
+                    let profile_name = session
+                        .info
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .profile_name
+                        .clone();
+                    self.apply_connection_message(pid, &process_name, &profile_name, msg);
+                }
                 Ok(ReadOutcome::Timeout) => {
                     if self.shutting_down.load(Ordering::SeqCst) {
                         break;
                     }
                     if !process::is_process_alive(pid) {
+                        self.close_connections_for_pid(pid, ConnectionReason::ProcessExited);
                         self.push_log(
                             LogLevel::Info,
                             EventCategory::Lifecycle,
@@ -1571,8 +1929,16 @@ impl EngineInner {
                     }
                 }
                 Ok(ReadOutcome::Eof) => {
+                    let alive = process::is_process_alive(pid);
+                    self.close_connections_for_pid(
+                        pid,
+                        if alive {
+                            ConnectionReason::SessionEnded
+                        } else {
+                            ConnectionReason::ProcessExited
+                        },
+                    );
                     if !self.shutting_down.load(Ordering::SeqCst) {
-                        let alive = process::is_process_alive(pid);
                         let lang = self.language();
                         let unloading = matches!(session.state(), SessionState::Unloading);
                         self.push_log(
@@ -1608,6 +1974,7 @@ impl EngineInner {
                     break;
                 }
                 Err(err) => {
+                    self.close_connections_for_pid(pid, ConnectionReason::SessionEnded);
                     if !self.shutting_down.load(Ordering::SeqCst) {
                         self.push_log_l10n(
                             LogLevel::Warn,
@@ -2078,6 +2445,7 @@ pub fn build_hook_config(
         remote_dns: settings.remote_dns,
         proxy_udp: settings.proxy_udp,
         bypass_lan: settings.bypass_lan,
+        bypass_cidrs: settings.bypass_cidrs.clone(),
         language: settings.language,
         proxy_failure: settings.proxy_failure,
     })
@@ -2118,6 +2486,220 @@ mod tests {
 
     fn local_profile(name: &str) -> ProxyProfile {
         ProxyProfile::new(name, ProxyProtocol::Socks5, "127.0.0.1", 7890, "", "")
+    }
+
+    #[test]
+    fn connection_table_tracks_traffic_closes_and_prunes() {
+        let mut table = ConnectionTable::new();
+        assert!(table.apply(
+            100,
+            "app.exe",
+            "clash",
+            HookMessage::ConnectionOpened {
+                id: 1,
+                protocol: ConnectionProtocol::Tcp,
+                target: "example.com".into(),
+                port: 443,
+                route: ConnectionRoute::Proxy,
+                egress: "127.0.0.1:7890".into(),
+            }
+        ));
+        let snap = table.snapshot();
+        assert_eq!(snap.connections.len(), 1);
+        assert_eq!(snap.active_proxied, 1);
+        assert_eq!(snap.connections[0].egress, "clash");
+        assert!(snap.connections[0].active);
+
+        assert!(table.apply(
+            100,
+            "app.exe",
+            "clash",
+            HookMessage::ConnectionTraffic {
+                id: 1,
+                up_bytes: 120,
+                down_bytes: 300,
+            }
+        ));
+        // Out-of-order / lower absolute counters never decrease totals.
+        assert!(!table.apply(
+            100,
+            "app.exe",
+            "clash",
+            HookMessage::ConnectionTraffic {
+                id: 1,
+                up_bytes: 100,
+                down_bytes: 200,
+            }
+        ));
+        let snap = table.snapshot();
+        assert_eq!(snap.total_up_bytes, 120);
+        assert_eq!(snap.total_down_bytes, 300);
+
+        // One-shot direct event is closed immediately and does not count as
+        // active proxy traffic.
+        assert!(table.apply(
+            101,
+            "other.exe",
+            "",
+            HookMessage::ConnectionEvent {
+                id: 1,
+                protocol: ConnectionProtocol::Tcp,
+                target: "192.168.1.5".into(),
+                port: 445,
+                route: ConnectionRoute::Direct,
+                reason: ConnectionReason::DirectCidr,
+                detail: String::new(),
+            }
+        ));
+        let snap = table.snapshot();
+        assert_eq!(snap.connections.len(), 2);
+        assert_eq!(snap.active_proxied, 1);
+        let direct = snap.connections.iter().find(|row| row.pid == 101).unwrap();
+        assert!(!direct.active);
+        assert_eq!(direct.reason, Some(ConnectionReason::DirectCidr));
+
+        assert!(table.apply(
+            100,
+            "app.exe",
+            "clash",
+            HookMessage::ConnectionClosed {
+                id: 1,
+                up_bytes: 150,
+                down_bytes: 500,
+            }
+        ));
+        let snap = table.snapshot();
+        assert_eq!(snap.active_proxied, 0);
+        assert_eq!(snap.total_up_bytes, 150);
+        assert_eq!(snap.total_down_bytes, 500);
+        let closed = snap.connections.iter().find(|row| row.pid == 100).unwrap();
+        assert!(!closed.active);
+        assert!(closed.ended_ms.is_some());
+
+        // Hook ids restart after re-injection; the engine still allocates a
+        // fresh unique row id and maps the new active connection.
+        assert!(table.apply(
+            100,
+            "app.exe",
+            "",
+            HookMessage::ConnectionOpened {
+                id: 1,
+                protocol: ConnectionProtocol::Udp,
+                target: "1.1.1.1".into(),
+                port: 53,
+                route: ConnectionRoute::Proxy,
+                egress: String::new(),
+            }
+        ));
+        let snap = table.snapshot();
+        assert_eq!(snap.active_proxied, 1);
+        let active = snap.connections.iter().find(|row| row.active).unwrap();
+        assert_ne!(active.id, closed.id);
+        // Falling back to hook egress when no profile name is available.
+        assert_eq!(active.egress, "");
+
+        assert!(table.apply(
+            100,
+            "app.exe",
+            "clash",
+            HookMessage::ConnectionTraffic {
+                id: 1,
+                up_bytes: 10,
+                down_bytes: 20,
+            }
+        ));
+        assert!(table.close_pid(100, ConnectionReason::Disabled));
+        let snap = table.snapshot();
+        assert_eq!(snap.active_proxied, 0);
+        let row = snap
+            .connections
+            .iter()
+            .find(|row| row.id == active.id)
+            .unwrap();
+        assert!(!row.active);
+        assert_eq!(row.reason, Some(ConnectionReason::Disabled));
+        assert_eq!(snap.total_up_bytes, 160);
+        assert_eq!(snap.total_down_bytes, 520);
+
+        // Clearing removes closed rows but keeps a still-active connection.
+        assert!(table.apply(
+            102,
+            "third.exe",
+            "clash",
+            HookMessage::ConnectionOpened {
+                id: 7,
+                protocol: ConnectionProtocol::Tcp,
+                target: "example.org".into(),
+                port: 80,
+                route: ConnectionRoute::Proxy,
+                egress: String::new(),
+            }
+        ));
+        assert!(table.clear_closed());
+        let snap = table.snapshot();
+        assert_eq!(snap.connections.len(), 1);
+        assert_eq!(snap.connections[0].pid, 102);
+        assert_eq!(snap.total_up_bytes, 160);
+
+        // FIFO pruning bounds retained closed history.
+        for index in 0..(CONNECTION_CAPACITY + 25) {
+            table.apply(
+                200,
+                "many.exe",
+                "",
+                HookMessage::ConnectionEvent {
+                    id: index as u64,
+                    protocol: ConnectionProtocol::Tcp,
+                    target: "10.0.0.1".into(),
+                    port: 80,
+                    route: ConnectionRoute::Direct,
+                    reason: ConnectionReason::DirectCidr,
+                    detail: String::new(),
+                },
+            );
+        }
+        let snap = table.snapshot();
+        assert!(snap.connections.len() <= CONNECTION_CAPACITY);
+        assert_eq!(snap.active_proxied, 1);
+    }
+
+    #[test]
+    fn engine_connection_snapshot_revision_and_clear() {
+        let dir = TempDir::new("connections");
+        let engine = test_engine(&dir);
+        let before = engine.connections_revision();
+        assert!(engine.connections_snapshot().connections.is_empty());
+        assert!(engine.inner.apply_connection_message(
+            42,
+            "demo.exe",
+            "egress",
+            HookMessage::ConnectionOpened {
+                id: 1,
+                protocol: ConnectionProtocol::Tcp,
+                target: "example.com".into(),
+                port: 443,
+                route: ConnectionRoute::Proxy,
+                egress: String::new(),
+            }
+        ));
+        assert!(engine.connections_revision() > before);
+        let rev = engine.connections_revision();
+        let snap = engine.connections_snapshot();
+        assert_eq!(snap.connections.len(), 1);
+        assert_eq!(snap.active_proxied, 1);
+        // Closing via the engine helper bumps revision and marks the row.
+        engine
+            .inner
+            .close_connections_for_pid(42, ConnectionReason::ProcessExited);
+        assert!(engine.connections_revision() > rev);
+        let snap = engine.connections_snapshot();
+        assert_eq!(snap.active_proxied, 0);
+        assert_eq!(
+            snap.connections[0].reason,
+            Some(ConnectionReason::ProcessExited)
+        );
+        engine.clear_connection_history();
+        assert!(engine.connections_snapshot().connections.is_empty());
     }
 
     #[test]
