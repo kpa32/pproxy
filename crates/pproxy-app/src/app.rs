@@ -191,6 +191,8 @@ pub struct PProxyApp {
     /// Executable-name key of the group whose instance list is open.
     pub process_group_modal: Option<String>,
     pub sessions: Vec<SessionInfo>,
+    /// Latest injection error per PID (e.g. sandboxed browser processes).
+    pub injection_failures: HashMap<u32, String>,
     pub injecting: HashSet<u32>,
     /// PIDs with an unload request currently running on a background task.
     pub unloading: HashSet<u32>,
@@ -223,6 +225,7 @@ impl PProxyApp {
         // synchronous Toolhelp scan.
         let processes = engine.processes();
         let sessions = engine.sessions();
+        let injection_failures = engine.injection_failures();
         let initial = engine.logs_since(0);
         let logs = LogsState::new(initial);
         let lang = config.settings.language;
@@ -314,6 +317,7 @@ impl PProxyApp {
             log_scroll: UniformListScrollHandle::new(),
             process_group_modal: None,
             sessions,
+            injection_failures,
             injecting: HashSet::new(),
             unloading: HashSet::new(),
             process_search,
@@ -427,6 +431,11 @@ impl PProxyApp {
         if config != self.config {
             self.config = config;
             self.process_view_dirty = true;
+            changed = true;
+        }
+        let failures = self.engine.injection_failures();
+        if failures != self.injection_failures {
+            self.injection_failures = failures;
             changed = true;
         }
         if !self.logs.paused {

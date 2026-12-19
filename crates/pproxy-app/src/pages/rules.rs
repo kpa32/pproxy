@@ -184,6 +184,13 @@ impl PProxyApp {
                     .iter()
                     .filter(|proc_info| self.session_for(proc_info.pid).is_some())
                     .count();
+                let failed = matching
+                    .iter()
+                    .filter(|proc_info| {
+                        self.session_for(proc_info.pid).is_none()
+                            && self.injection_failures.contains_key(&proc_info.pid)
+                    })
+                    .count();
                 let first_path = matching.iter().find_map(|proc_info| proc_info.path.clone());
                 let icon_image = first_path
                     .as_deref()
@@ -202,6 +209,11 @@ impl PProxyApp {
                 };
 
                 let subtitle: String = match first_path {
+                    Some(path) if failed > 0 => tf(
+                        lang,
+                        || format!("{path} · {failed} 个进程无法注入"),
+                        || format!("{path} · {failed} process(es) failed injection"),
+                    ),
                     Some(path) => path,
                     None if rule.auto_inject => t(
                         lang,
@@ -279,6 +291,17 @@ impl PProxyApp {
                             || format!("{injected}/{running} injected"),
                         ),
                         p.info,
+                        p,
+                    )
+                    .into_any_element()
+                } else if failed > 0 {
+                    ui::chip(
+                        tf(
+                            lang,
+                            || format!("{failed}/{running} 无法注入"),
+                            || format!("{failed}/{running} failed"),
+                        ),
+                        p.danger,
                         p,
                     )
                     .into_any_element()

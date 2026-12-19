@@ -23,6 +23,10 @@ const SESSION_POLL_INTERVAL: Duration = Duration::from_millis(150);
 const STATE_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 const DISCOVERY_LISTEN_WAIT: Duration = Duration::from_millis(300);
 const AUTO_RETRY_BACKOFF: Duration = Duration::from_secs(8);
+/// Stop automatic retries for a PID after this many failed injections (e.g.
+/// sandboxed browser content processes) until it exits or is retried
+/// explicitly; prevents endless warning spam every backoff period.
+const AUTO_MAX_ATTEMPTS: u32 = 3;
 /// Hook-side unload drain timeout is 8s + 2s + 2s; give it margin.
 const UNLOAD_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -161,6 +165,19 @@ struct LogRing {
     entries: VecDeque<LogEntry>,
 }
 
+#[derive(Debug, Clone)]
+struct AutoAttempt {
+    profile_id: String,
+    at: Instant,
+    failures: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InjectionFailure {
+    pub process_name: String,
+    pub message: String,
+}
+
 struct Session {
     info: Mutex<SessionInfo>,
     cmd: Mutex<Option<Arc<ConnectedPipe>>>,
@@ -195,12 +212,16 @@ struct EngineInner {
     processes: Mutex<Vec<ProcessInfo>>,
     watcher_stop: AtomicBool,
     shutting_down: AtomicBool,
-    auto_attempts: Mutex<HashMap<u32, (String, Instant)>>,
+    auto_attempts: Mutex<HashMap<u32, AutoAttempt>>,
     /// Processes explicitly unloaded by the user while their executable still
     /// matches an auto-inject rule: pid → lower-case executable name. Cleared
     /// when the process exits, the user manually proxies it, or a rule is
     /// explicitly re-applied.
     suppressed: Mutex<HashMap<u32, String>>,
+    /// Last injection error per PID for processes that could not be injected
+    /// (e.g. sandboxed browser content processes). Cleared on success or when
+    /// the process exits.
+    inject_failures: Mutex<HashMap<u32, InjectionFailure>>,
     /// Serializes injection/attach attempts so the watcher and explicit UI
     /// actions never inject the same process concurrently.
     inject_lock: Mutex<()>,
@@ -240,6 +261,7 @@ impl Engine {
             shutting_down: AtomicBool::new(false),
             auto_attempts: Mutex::new(HashMap::new()),
             suppressed: Mutex::new(HashMap::new()),
+            inject_failures: Mutex::new(HashMap::new()),
             inject_lock: Mutex::new(()),
             options,
         });
@@ -373,6 +395,18 @@ impl Engine {
 
     pub fn inject_process(&self, pid: u32, profile_id: &str) -> Result<(), EngineError> {
         self.inner.inject_internal(pid, profile_id, false)
+    }
+
+    /// Latest injection failure for each PID that could not be injected.
+    /// Used by the UI to mark sandboxed/uninjectable processes explicitly.
+    pub fn injection_failures(&self) -> HashMap<u32, String> {
+        self.inner
+            .inject_failures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(pid, failure)| (*pid, failure.message.clone()))
+            .collect()
     }
 
     pub fn stop_process(&self, pid: u32) -> Result<(), EngineError> {
@@ -649,6 +683,18 @@ impl EngineInner {
             .unwrap_or_else(|e| e.into_inner())
             .refresh();
         *self.processes.lock().unwrap_or_else(|e| e.into_inner()) = list.clone();
+        {
+            let mut failures = self
+                .inject_failures
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            failures.retain(|pid, failure| {
+                list.iter().any(|proc_info| {
+                    proc_info.pid == *pid
+                        && proc_info.name.eq_ignore_ascii_case(&failure.process_name)
+                })
+            });
+        }
         list
     }
 
@@ -768,6 +814,11 @@ impl EngineInner {
         let snapshot = cfg.clone();
         drop(cfg);
         if removed {
+            let normalized = pproxy_core::normalize_process_name(process_name);
+            self.inject_failures
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|_, failure| !failure.process_name.eq_ignore_ascii_case(&normalized));
             self.persist(&snapshot)?;
         }
         Ok(())
@@ -978,6 +1029,51 @@ impl EngineInner {
     }
 
     fn inject_internal(
+        self: &Arc<Self>,
+        pid: u32,
+        profile_id: &str,
+        auto: bool,
+    ) -> Result<(), EngineError> {
+        let result = self.inject_internal_inner(pid, profile_id, auto);
+        match &result {
+            Ok(()) | Err(EngineError::AlreadyInjected(_)) => {
+                self.inject_failures
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&pid);
+                self.auto_attempts
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&pid);
+            }
+            Err(EngineError::Unloading(_)) => {}
+            Err(err @ (EngineError::Inject(_) | EngineError::Pipe(_))) => {
+                let process_name = self
+                    .processes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .find(|proc_info| proc_info.pid == pid)
+                    .map(|proc_info| proc_info.name.clone())
+                    .or_else(|| resolve_process_info(pid).map(|proc_info| proc_info.name))
+                    .unwrap_or_else(|| format!("pid-{pid}.exe"));
+                self.inject_failures
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(
+                        pid,
+                        InjectionFailure {
+                            process_name,
+                            message: err.to_string(),
+                        },
+                    );
+            }
+            Err(_) => {}
+        }
+        result
+    }
+
+    fn inject_internal_inner(
         self: &Arc<Self>,
         pid: u32,
         profile_id: &str,
@@ -1549,11 +1645,25 @@ impl EngineInner {
                 if let Err(err) = self.inject_internal(proc_info.pid, &rule.profile_id, true) {
                     // A concurrent explicit action may have attached the
                     // process between the snapshot above and this call.
-                    if !matches!(err, EngineError::AlreadyInjected(_)) {
-                        self.auto_attempts
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(proc_info.pid, (rule.profile_id.clone(), Instant::now()));
+                    if !matches!(
+                        err,
+                        EngineError::AlreadyInjected(_) | EngineError::Unloading(_)
+                    ) {
+                        let mut attempts =
+                            self.auto_attempts.lock().unwrap_or_else(|e| e.into_inner());
+                        let failures = attempts
+                            .get(&proc_info.pid)
+                            .filter(|attempt| attempt.profile_id == rule.profile_id)
+                            .map(|attempt| attempt.failures.saturating_add(1))
+                            .unwrap_or(1);
+                        attempts.insert(
+                            proc_info.pid,
+                            AutoAttempt {
+                                profile_id: rule.profile_id.clone(),
+                                at: Instant::now(),
+                                failures,
+                            },
+                        );
                     }
                     let _ = err; // already logged by inject_internal
                 }
@@ -1826,16 +1936,18 @@ impl EngineInner {
     fn in_backoff(&self, pid: u32, profile_id: &str) -> bool {
         let attempts = self.auto_attempts.lock().unwrap_or_else(|e| e.into_inner());
         match attempts.get(&pid) {
-            Some((id, when)) => id == profile_id && when.elapsed() < AUTO_RETRY_BACKOFF,
+            Some(attempt) => {
+                attempt.profile_id == profile_id
+                    && (attempt.failures >= AUTO_MAX_ATTEMPTS
+                        || attempt.at.elapsed() < AUTO_RETRY_BACKOFF)
+            }
             None => false,
         }
     }
 
     fn prune_auto_attempts(&self) {
         let mut attempts = self.auto_attempts.lock().unwrap_or_else(|e| e.into_inner());
-        attempts.retain(|pid, (_, when)| {
-            when.elapsed() < AUTO_RETRY_BACKOFF || process::is_process_alive(*pid)
-        });
+        attempts.retain(|pid, _| process::is_process_alive(*pid));
     }
 }
 

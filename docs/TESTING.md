@@ -57,6 +57,7 @@ cargo test -p pproxy-testkit --test e2e -- --nocapture
 | `unload_under_auto_inject_rule_is_not_reinjected_until_proxy_or_rule_reapplied` | 规则 auto_inject 开启时卸载运行中进程，等待多个 watcher 周期也不被重注；手动「代理」或 `apply_rule_now` 解除抑制并恢复代理；原进程退出后同名新进程仍正常自动注入 |
 | `unload_aborts_while_app_holds_fake_dns_result_then_succeeds_after_free` | 靶机持有 Hook 分配的假 `ADDRINFO` 时卸载必须安全中止、保留 DLL 并恢复原 Active 状态；靶机释放后仍可正常操作并退出 |
 | `unload_all_unloads_multiple_processes` | 两个已注入靶机进程一次 `unload_all` 全部安全卸载，DLL 消失、会话清空、进程存活并恢复直连 |
+| `injection_failure_is_recorded_reported_and_cleared_on_rule_removal` | 注入失败（缺失 DLL）会记录失败原因并通过 `injection_failures` 暴露给 UI；`apply_rule_now` 统计失败；删除规则清除失败标记 |
 | `profile_probe_works_for_socks5_and_http` | 「测试连接」探针走真实 SOCKS5/HTTP 握手；错误密码返回认证失败 |
 | `block_policy_blocks_when_proxy_offline_and_recovers_without_reinject` | 默认 `Block`：代理离线时连接失败、日志记录阻断且无直连回退；同端口重启代理并等待 5s 冷却后下一条连接自动恢复代理，不重新注入 |
 | `direct_policy_falls_back_then_returns_to_proxy_after_recovery` | `Direct`：代理离线时记录回退直连（冷却期内不重复告警）；代理恢复并过冷却后下一条连接自动回到代理并记录恢复 |

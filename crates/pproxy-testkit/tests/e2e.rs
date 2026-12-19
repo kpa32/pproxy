@@ -1394,6 +1394,64 @@ fn unload_aborts_while_app_holds_fake_dns_result_then_succeeds_after_free() {
 }
 
 #[test]
+fn injection_failure_is_recorded_reported_and_cleared_on_rule_removal() {
+    let dir = TempDir::new("inject-failure");
+    let mock = MockProxy::start(MockConfig::default()).unwrap();
+    let engine = Engine::new(EngineOptions {
+        config_path: dir.0.join("config.json"),
+        enable_watcher: false,
+        watcher_interval: Duration::from_millis(150),
+        handshake_timeout: Duration::from_secs(10),
+        // Force a deterministic injection failure.
+        hook_dll_x64: Some(dir.0.join("missing-hook.dll")),
+        ..Default::default()
+    });
+    let profile_id = add_socks5(&engine, &mock, "", "");
+
+    let copied = dir
+        .0
+        .join(format!("pproxy-fail-{}.exe", std::process::id()));
+    std::fs::copy(target_exe(), &copied).unwrap();
+    let rule_name = copied.file_name().unwrap().to_string_lossy().to_string();
+    let mut target =
+        TargetProcess::spawn(&copied, &["one", "tcp", "fail.invalid", "9001"]).unwrap();
+    target.expect_line(READY_TIMEOUT, "READY").unwrap();
+    let pid = target.pid();
+
+    let err = engine.inject_process(pid, &profile_id).unwrap_err();
+    assert!(
+        err.to_string().contains("missing-hook.dll")
+            || err.to_string().contains("找不到注入用 DLL"),
+        "unexpected error: {err}"
+    );
+    assert!(engine.session(pid).is_none());
+    let failures = engine.injection_failures();
+    let message = failures
+        .get(&pid)
+        .unwrap_or_else(|| panic!("missing failure entry: {failures:?}"));
+    assert!(
+        message.contains("missing-hook.dll"),
+        "failure message should include the reason: {message}"
+    );
+
+    engine.upsert_rule(&rule_name, &profile_id, true).unwrap();
+    let outcome = engine.apply_rule_now(&rule_name);
+    assert_eq!(outcome.matched, 1, "outcome: {outcome:?}");
+    assert_eq!(outcome.activated, 0, "outcome: {outcome:?}");
+    assert_eq!(outcome.failed, 1, "outcome: {outcome:?}");
+    assert!(engine.injection_failures().contains_key(&pid));
+
+    // Deleting the rule clears its failure marker for that executable.
+    engine.remove_rule(&rule_name).unwrap();
+    assert!(
+        !engine.injection_failures().contains_key(&pid),
+        "removing the rule should clear failure state: {:?}",
+        engine.injection_failures()
+    );
+    drop(target);
+}
+
+#[test]
 fn unload_all_unloads_multiple_processes() {
     let dir = TempDir::new("unload-all");
     let mock = MockProxy::start(MockConfig::default()).unwrap();

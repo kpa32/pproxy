@@ -17,7 +17,12 @@ use crate::process_view::ProcessGroup;
 use crate::theme::Palette;
 use crate::ui;
 
-fn status_chip(state: Option<&SessionState>, lang: Language, p: &Palette) -> AnyElement {
+fn status_chip(
+    state: Option<&SessionState>,
+    failure: Option<&str>,
+    lang: Language,
+    p: &Palette,
+) -> AnyElement {
     match state {
         Some(SessionState::Active) => {
             ui::chip(t(lang, "已代理", "Proxied"), p.success, p).into_any_element()
@@ -33,6 +38,9 @@ fn status_chip(state: Option<&SessionState>, lang: Language, p: &Palette) -> Any
         }
         Some(SessionState::Failed(_)) => {
             ui::chip(t(lang, "异常", "Error"), p.danger, p).into_any_element()
+        }
+        None if failure.is_some() => {
+            ui::chip(t(lang, "注入失败", "Injection failed"), p.danger, p).into_any_element()
         }
         None => ui::neutral_chip(t(lang, "未注入", "Not injected"), p).into_any_element(),
     }
@@ -398,6 +406,7 @@ impl PProxyApp {
             .map(|session| session.state.is_live())
             .unwrap_or(false);
         let injected = session.is_some();
+        let failed = session.is_none() && self.injection_failures.contains_key(&pid);
         let is_injecting = self.injecting.contains(&pid);
         let is_unloading = self.unloading.contains(&pid)
             || matches!(
@@ -441,7 +450,11 @@ impl PProxyApp {
             Button::new(inject_id)
                 .primary()
                 .small()
-                .label(t(lang, "代理", "Proxy"))
+                .label(if failed {
+                    t(lang, "重试", "Retry")
+                } else {
+                    t(lang, "代理", "Proxy")
+                })
                 .loading(is_injecting)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if can_click {
@@ -487,7 +500,12 @@ impl PProxyApp {
         let session = self.session_for(pid).cloned();
         let live = session.as_ref().map(|s| s.state.is_live()).unwrap_or(false);
         let state = session.as_ref().map(|s| s.state.clone());
-        let status = status_chip(state.as_ref(), lang, p);
+        let failure = if session.is_none() {
+            self.injection_failures.get(&pid).cloned()
+        } else {
+            None
+        };
+        let status = status_chip(state.as_ref(), failure.as_deref(), lang, p);
 
         let pill = self.egress_pill(
             &proc_info.name,
@@ -500,11 +518,23 @@ impl PProxyApp {
         let action = self.process_action_button(pid, &name, "proc", lang, p, cx);
 
         let arch = proc_info.arch.label();
-        let path_text = proc_info
-            .path
-            .as_deref()
-            .unwrap_or(t(lang, "路径不可见", "Path unavailable"))
-            .to_string();
+        let path_text = match &failure {
+            Some(reason) => tf(
+                lang,
+                || format!("无法注入: {reason}"),
+                || format!("Injection failed: {reason}"),
+            ),
+            None => proc_info
+                .path
+                .as_deref()
+                .unwrap_or(t(lang, "路径不可见", "Path unavailable"))
+                .to_string(),
+        };
+        let path_color = if failure.is_some() {
+            p.danger
+        } else {
+            p.muted_fg
+        };
         let avatar = self.process_avatar_for(&name, proc_info.path.as_deref(), p);
 
         h_flex()
@@ -547,7 +577,7 @@ impl PProxyApp {
                     .child(
                         div()
                             .text_size(px(11.5))
-                            .text_color(p.muted_fg)
+                            .text_color(path_color)
                             .truncate()
                             .child(path_text),
                     ),
@@ -583,6 +613,14 @@ impl PProxyApp {
             .processes
             .iter()
             .filter(|proc_info| self.session_for(proc_info.pid).is_some())
+            .count();
+        let failed = group
+            .processes
+            .iter()
+            .filter(|proc_info| {
+                self.session_for(proc_info.pid).is_none()
+                    && self.injection_failures.contains_key(&proc_info.pid)
+            })
             .count();
         let any_unloading = group.processes.iter().any(|proc_info| {
             self.unloading.contains(&proc_info.pid)
@@ -629,6 +667,17 @@ impl PProxyApp {
                     || format!("{injected}/{total} injected"),
                 ),
                 p.info,
+                p,
+            )
+            .into_any_element()
+        } else if failed > 0 {
+            ui::chip(
+                tf(
+                    lang,
+                    || format!("{failed}/{total} 无法注入"),
+                    || format!("{failed}/{total} failed"),
+                ),
+                p.danger,
                 p,
             )
             .into_any_element()
@@ -751,13 +800,37 @@ impl PProxyApp {
             .iter()
             .filter(|proc_info| self.session_for(proc_info.pid).is_some())
             .count();
+        let failed = group
+            .processes
+            .iter()
+            .filter(|proc_info| {
+                self.session_for(proc_info.pid).is_none()
+                    && self.injection_failures.contains_key(&proc_info.pid)
+            })
+            .count();
         let egress = self.egress_label(&group.name, lang);
         let subtitle = tf(
             lang,
-            || format!("{total} 个实例 · 已注入 {injected} · 已代理 {live} · 出口 {egress}"),
+            || {
+                let failed_part = if failed > 0 {
+                    format!(" · 无法注入 {failed}")
+                } else {
+                    String::new()
+                };
+                format!(
+                    "{total} 个实例 · 已注入 {injected} · 已代理 {live}{failed_part} · 出口 {egress}"
+                )
+            },
             || {
                 let word = if total == 1 { "instance" } else { "instances" };
-                format!("{total} {word} · {injected} injected · {live} proxied · egress {egress}")
+                let failed_part = if failed > 0 {
+                    format!(" · {failed} failed injection")
+                } else {
+                    String::new()
+                };
+                format!(
+                    "{total} {word} · {injected} injected · {live} proxied{failed_part} · egress {egress}"
+                )
             },
         );
 
@@ -794,13 +867,30 @@ impl PProxyApp {
             } else {
                 idle_pids.push(pid);
             }
-            let status = status_chip(state.as_ref(), lang, p);
+            let failure = if session.is_none() {
+                self.injection_failures.get(&pid).cloned()
+            } else {
+                None
+            };
+            let status = status_chip(state.as_ref(), failure.as_deref(), lang, p);
             let action = self.process_action_button(pid, &group.name, "group", lang, p, cx);
-            let path_text = proc_info
-                .path
-                .as_deref()
-                .unwrap_or(t(lang, "路径不可见", "Path unavailable"))
-                .to_string();
+            let path_text = match &failure {
+                Some(reason) => tf(
+                    lang,
+                    || format!("无法注入: {reason}"),
+                    || format!("Injection failed: {reason}"),
+                ),
+                None => proc_info
+                    .path
+                    .as_deref()
+                    .unwrap_or(t(lang, "路径不可见", "Path unavailable"))
+                    .to_string(),
+            };
+            let path_color = if failure.is_some() {
+                p.danger
+            } else {
+                p.muted_fg
+            };
             instance_rows.push(
                 h_flex()
                     .id(ElementId::Name(format!("group-instance-{pid}").into()))
@@ -835,7 +925,7 @@ impl PProxyApp {
                             .child(
                                 div()
                                     .text_size(px(11.))
-                                    .text_color(p.muted_fg)
+                                    .text_color(path_color)
                                     .truncate()
                                     .child(path_text),
                             ),
