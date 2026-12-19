@@ -1,4 +1,8 @@
 //! Live log page fed by hook events, lifecycle messages and errors.
+//!
+//! The list is virtualized with `uniform_list` so only visible rows are built
+//! and laid out; the filtered view is cached in `LogsState` and updated
+//! incrementally as batches arrive.
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Sizable as _;
@@ -12,6 +16,8 @@ use crate::app::PProxyApp;
 use crate::i18n::t;
 use crate::theme::Palette;
 use crate::ui;
+
+const LOG_ROW_HEIGHT: f32 = 30.0;
 
 impl PProxyApp {
     pub fn render_logs(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -32,7 +38,8 @@ impl PProxyApp {
                 p,
             )
             .on_click(cx.listener(move |this, _, _window, cx| {
-                this.logs.level = level;
+                this.logs.set_level(level);
+                this.log_scroll.scroll_to_item(0, ScrollStrategy::Top);
                 cx.notify();
             }));
             filter_buttons.push(button);
@@ -82,44 +89,83 @@ impl PProxyApp {
             p,
         );
 
-        let total = self.logs.entries.len();
-        let visible: Vec<pproxy_injector::LogEntry> =
-            self.logs.visible().take(300).cloned().collect();
-        let shown = visible.len();
-        let rows: Vec<AnyElement> = visible
-            .iter()
-            .map(|entry| Self::log_row(entry, lang, p).into_any_element())
-            .collect();
+        let total = self.logs.total_len();
+        let shown = self.logs.filtered_len();
+        let palette = p.clone();
+        let list_lang = lang;
+        let list = uniform_list(
+            "log-list",
+            shown,
+            cx.processor(
+                move |this: &mut PProxyApp, range: std::ops::Range<usize>, _window, _cx| {
+                    let mut rows = Vec::with_capacity(range.len());
+                    for ix in range {
+                        let Some(entry) = this.logs.visible_entry(ix) else {
+                            continue;
+                        };
+                        rows.push(
+                            div()
+                                .h(px(LOG_ROW_HEIGHT))
+                                .px(px(6.))
+                                .child(Self::log_row(entry, list_lang, &palette))
+                                .into_any_element(),
+                        );
+                    }
+                    rows
+                },
+            ),
+        )
+        .size_full()
+        .track_scroll(&self.log_scroll);
 
-        let list: AnyElement = if rows.is_empty() {
-            v_flex()
-                .flex_1()
-                .items_center()
-                .justify_center()
-                .gap(px(8.))
-                .py(px(48.))
-                .child(
-                    Icon::new(IconName::FileText)
-                        .with_size(px(24.))
-                        .text_color(p.muted_fg),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.5))
-                        .text_color(p.muted_fg)
-                        .child(if total == 0 {
-                            t(lang, "暂无日志", "No logs yet")
-                        } else {
-                            t(
-                                lang,
-                                "当前筛选条件下没有日志",
-                                "No logs match the current filter",
-                            )
-                        }),
-                )
-                .into_any_element()
+        let empty_state: AnyElement = v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap(px(8.))
+            .py(px(48.))
+            .child(
+                Icon::new(IconName::FileText)
+                    .with_size(px(24.))
+                    .text_color(p.muted_fg),
+            )
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(p.muted_fg)
+                    .child(if total == 0 {
+                        t(lang, "暂无日志", "No logs yet")
+                    } else {
+                        t(
+                            lang,
+                            "当前筛选条件下没有日志",
+                            "No logs match the current filter",
+                        )
+                    }),
+            )
+            .into_any_element();
+
+        let scrollbar = ui::vertical_scrollbar(&self.log_scroll, p);
+        let list_wrap = v_flex().relative().flex_1().min_h_0().w_full();
+        let list_wrap = if shown == 0 {
+            list_wrap.child(empty_state)
         } else {
-            v_flex().gap(px(1.)).children(rows).into_any_element()
+            list_wrap.child(list).child(scrollbar)
+        };
+
+        let footer_text = match lang {
+            Language::ZhCn => format!(
+                "显示 {shown} 条 · 共 {total} 条{}",
+                if self.logs.paused {
+                    " · 已暂停"
+                } else {
+                    ""
+                }
+            ),
+            Language::En => format!(
+                "Showing {shown} of {total} entries{}",
+                if self.logs.paused { " · Paused" } else { "" }
+            ),
         };
 
         v_flex()
@@ -134,15 +180,7 @@ impl PProxyApp {
                     .flex()
                     .flex_col()
                     .overflow_hidden()
-                    .child(
-                        div()
-                            .id("log-scroll")
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .p(px(6.))
-                            .child(list),
-                    )
+                    .child(list_wrap)
                     .child(
                         h_flex()
                             .flex_none()
@@ -152,19 +190,16 @@ impl PProxyApp {
                             .py(px(7.))
                             .text_size(px(11.))
                             .text_color(p.muted_fg)
-                            .child(match lang {
-                                Language::ZhCn => {
-                                    format!("显示 {shown} 条 · 共 {total} 条")
-                                }
-                                Language::En => {
-                                    format!("Showing {shown} of {total} entries")
-                                }
-                            }),
+                            .child(footer_text),
                     ),
             )
     }
 
-    fn log_row(entry: &pproxy_injector::LogEntry, lang: Language, p: &Palette) -> impl IntoElement {
+    fn log_row(
+        entry: &pproxy_injector::LogEntry,
+        lang: Language,
+        p: &Palette,
+    ) -> impl IntoElement + use<> {
         let time = chrono::DateTime::from_timestamp_millis(entry.timestamp_ms as i64)
             .map(|dt| {
                 dt.with_timezone(&chrono::Local)
@@ -178,10 +213,11 @@ impl PProxyApp {
             LogLevel::Error => (t(lang, "错误", "ERROR"), p.danger),
         };
         h_flex()
-            .items_start()
+            .w_full()
+            .h_full()
+            .items_center()
             .gap(px(8.))
             .px(px(8.))
-            .py(px(5.))
             .rounded(px(6.))
             .hover(|style| style.bg(p.list_hover))
             .child(
@@ -221,6 +257,7 @@ impl PProxyApp {
                 div()
                     .flex_1()
                     .min_w_0()
+                    .truncate()
                     .text_size(px(12.))
                     .text_color(p.fg)
                     .child(entry.message.clone()),

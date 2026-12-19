@@ -5,7 +5,6 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
-use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -15,7 +14,7 @@ use pproxy_injector::{ProcessInfo, SessionState};
 use crate::app::{NavPage, PProxyApp, ProfilePicker};
 use crate::i18n::{t, tf};
 use crate::process_view::ProcessGroup;
-use crate::theme::{Palette, with_alpha};
+use crate::theme::Palette;
 use crate::ui;
 
 fn status_chip(state: Option<&SessionState>, lang: Language, p: &Palette) -> AnyElement {
@@ -116,27 +115,7 @@ impl PProxyApp {
             )))
             .into_any_element();
 
-        let thumb_color = with_alpha(p.muted_fg, if p.is_dark { 0.45 } else { 0.42 });
-        let thumb_hover = with_alpha(p.muted_fg, 0.64);
-        let thumb_active = with_alpha(p.muted_fg, 0.80);
-        let track_color = with_alpha(p.muted_fg, if p.is_dark { 0.10 } else { 0.08 });
-        let scrollbar = Scrollbar::vertical(&self.process_scroll)
-            .viewport_from_layout()
-            .mode(ScrollbarMode::Always)
-            .styles(move |styles| {
-                styles
-                    .track(|style| style.width(px(11.)).bg(track_color))
-                    .thumb(|style| {
-                        style
-                            .width(px(6.))
-                            .inset(px(2.5))
-                            .radius(px(999.))
-                            .min_length(px(28.))
-                            .bg(thumb_color)
-                    })
-                    .thumb_hover(|style| style.width(px(7.)).inset(px(2.)).bg(thumb_hover))
-                    .thumb_active(|style| style.width(px(7.)).inset(px(2.)).bg(thumb_active))
-            });
+        let scrollbar = ui::vertical_scrollbar(&self.process_scroll, p);
 
         let list_wrap = v_flex().relative().flex_1().min_h_0().w_full();
         let list_wrap = if matched_groups == 0 {

@@ -1,6 +1,6 @@
 //! Root application view: state, background polling, actions and layout.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -18,7 +18,7 @@ use pproxy_core::{
     Config, Language, LogLevel, ProxyProfile, ProxyProtocol, Settings, ThemePreference,
 };
 use pproxy_injector::process::Arch;
-use pproxy_injector::{Engine, ProcessInfo, RuleApplyOutcome, SessionInfo};
+use pproxy_injector::{Engine, LogEntry, ProcessInfo, RuleApplyOutcome, SessionInfo};
 
 use crate::i18n::{t, tf};
 use crate::process_view::{ProcessGroup, build_groups, group_key};
@@ -95,19 +95,85 @@ pub struct RuleForm {
     pub error: Option<String>,
 }
 
+/// Number of newest entries retained by the desktop UI. Matches the engine
+/// ring capacity so the UI can show every entry the engine still has.
+pub const LOG_UI_CAPACITY: usize = pproxy_injector::LOG_CAPACITY;
+
+/// UI log model. Entries and the filtered view are chronological (oldest
+/// first) deques of shared entries; rendering indexes from the end so newest
+/// rows come first. Keeping both deques avoids cloning/filtering on each frame
+/// and makes push/pop O(1) even at tens of thousands of entries.
 pub struct LogsState {
     pub level: Option<LogLevel>,
-    pub entries: Vec<pproxy_injector::LogEntry>,
+    pub entries: VecDeque<Arc<LogEntry>>,
+    pub filtered: VecDeque<Arc<LogEntry>>,
     pub last_id: u64,
     pub paused: bool,
 }
 
 impl LogsState {
-    pub fn visible(&self) -> impl Iterator<Item = &pproxy_injector::LogEntry> {
-        self.entries
-            .iter()
-            .rev()
-            .filter(move |entry| self.level.map(|l| l == entry.level).unwrap_or(true))
+    pub fn new(initial: Vec<LogEntry>) -> Self {
+        let mut state = Self {
+            level: None,
+            entries: VecDeque::new(),
+            filtered: VecDeque::new(),
+            last_id: 0,
+            paused: false,
+        };
+        state.push_batch(initial);
+        state
+    }
+
+    fn matches(level: Option<LogLevel>, entry: &LogEntry) -> bool {
+        level.map(|l| l == entry.level).unwrap_or(true)
+    }
+
+    /// Append a batch of new entries, keeping both deques bounded.
+    pub fn push_batch(&mut self, batch: impl IntoIterator<Item = LogEntry>) {
+        for entry in batch {
+            if entry.id > self.last_id {
+                self.last_id = entry.id;
+            }
+            let entry = Arc::new(entry);
+            if Self::matches(self.level, &entry) {
+                self.filtered.push_back(entry.clone());
+            }
+            self.entries.push_back(entry);
+            while self.entries.len() > LOG_UI_CAPACITY {
+                if let Some(old) = self.entries.pop_front()
+                    && Self::matches(self.level, &old)
+                {
+                    self.filtered.pop_front();
+                }
+            }
+        }
+    }
+
+    pub fn set_level(&mut self, level: Option<LogLevel>) {
+        self.level = level;
+        self.filtered.clear();
+        for entry in &self.entries {
+            if Self::matches(self.level, entry) {
+                self.filtered.push_back(entry.clone());
+            }
+        }
+    }
+
+    /// Entry for row `index` where row 0 is the newest entry.
+    pub fn visible_entry(&self, index: usize) -> Option<&LogEntry> {
+        let len = self.filtered.len();
+        if index >= len {
+            return None;
+        }
+        self.filtered.get(len - 1 - index).map(|e| e.as_ref())
+    }
+
+    pub fn filtered_len(&self) -> usize {
+        self.filtered.len()
+    }
+
+    pub fn total_len(&self) -> usize {
+        self.entries.len()
     }
 }
 
@@ -121,6 +187,7 @@ pub struct PProxyApp {
     pub filtered_groups: Vec<ProcessGroup>,
     pub process_view_dirty: bool,
     pub process_scroll: UniformListScrollHandle,
+    pub log_scroll: UniformListScrollHandle,
     /// Executable-name key of the group whose instance list is open.
     pub process_group_modal: Option<String>,
     pub sessions: Vec<SessionInfo>,
@@ -157,8 +224,7 @@ impl PProxyApp {
         let processes = engine.processes();
         let sessions = engine.sessions();
         let initial = engine.logs_since(0);
-        let last_id = initial.last().map(|e| e.id).unwrap_or(0);
-        let entries: Vec<_> = initial.into_iter().rev().take(500).rev().collect();
+        let logs = LogsState::new(initial);
         let lang = config.settings.language;
 
         let process_search = cx.new(|cx| {
@@ -245,18 +311,14 @@ impl PProxyApp {
             filtered_groups: Vec::new(),
             process_view_dirty: true,
             process_scroll: UniformListScrollHandle::new(),
+            log_scroll: UniformListScrollHandle::new(),
             process_group_modal: None,
             sessions,
             injecting: HashSet::new(),
             unloading: HashSet::new(),
             process_search,
             filter_proxied: false,
-            logs: LogsState {
-                level: None,
-                entries,
-                last_id,
-                paused: false,
-            },
+            logs,
             probe_states: HashMap::new(),
             profile_form: None,
             rule_form: None,
@@ -370,14 +432,7 @@ impl PProxyApp {
         if !self.logs.paused {
             let fresh = self.engine.logs_since(self.logs.last_id);
             if !fresh.is_empty() {
-                for entry in fresh {
-                    self.logs.last_id = entry.id;
-                    self.logs.entries.push(entry);
-                }
-                let len = self.logs.entries.len();
-                if len > 500 {
-                    self.logs.entries.drain(..len - 500);
-                }
+                self.logs.push_batch(fresh);
                 changed = true;
             }
         }
@@ -1729,6 +1784,8 @@ impl PProxyApp {
     pub fn clear_logs(&mut self, cx: &mut Context<Self>) {
         self.engine.clear_logs();
         self.logs.entries.clear();
+        self.logs.filtered.clear();
+        self.log_scroll.scroll_to_item(0, ScrollStrategy::Top);
         cx.notify();
     }
 
@@ -2048,6 +2105,96 @@ impl Drop for PProxyApp {
 /// Used by the settings page to show whether the hook DLL is available.
 pub fn hook_dll_available(arch: Arch) -> bool {
     pproxy_injector::hook_dll::hook_dll_path(arch).is_ok()
+}
+
+#[cfg(test)]
+mod log_state_tests {
+    use super::{LOG_UI_CAPACITY, LogsState};
+    use pproxy_core::{EventCategory, LogLevel};
+    use pproxy_injector::LogEntry;
+
+    fn entry(id: u64, level: LogLevel) -> LogEntry {
+        LogEntry {
+            id,
+            timestamp_ms: id,
+            level,
+            category: EventCategory::System,
+            pid: None,
+            process_name: None,
+            message: format!("msg {id}"),
+        }
+    }
+
+    #[test]
+    fn filtered_view_is_newest_first_and_updated_incrementally() {
+        let mut logs = LogsState::new(vec![
+            entry(1, LogLevel::Info),
+            entry(2, LogLevel::Warn),
+            entry(3, LogLevel::Error),
+        ]);
+        assert_eq!(logs.total_len(), 3);
+        assert_eq!(logs.filtered_len(), 3);
+        assert_eq!(logs.visible_entry(0).map(|e| e.id), Some(3));
+        assert_eq!(logs.visible_entry(2).map(|e| e.id), Some(1));
+        assert!(logs.visible_entry(3).is_none());
+
+        logs.set_level(Some(LogLevel::Warn));
+        assert_eq!(logs.filtered_len(), 1);
+        assert_eq!(logs.visible_entry(0).map(|e| e.id), Some(2));
+
+        logs.push_batch(vec![entry(4, LogLevel::Warn), entry(5, LogLevel::Info)]);
+        assert_eq!(logs.total_len(), 5);
+        assert_eq!(logs.filtered_len(), 2);
+        assert_eq!(logs.visible_entry(0).map(|e| e.id), Some(4));
+        assert_eq!(logs.visible_entry(1).map(|e| e.id), Some(2));
+
+        logs.set_level(None);
+        assert_eq!(logs.filtered_len(), 5);
+        assert_eq!(logs.visible_entry(0).map(|e| e.id), Some(5));
+    }
+
+    #[test]
+    fn bounded_deques_drop_oldest_entries_and_keep_filter_aligned() {
+        let total = LOG_UI_CAPACITY as u64 + 5;
+        let mut logs = LogsState::new(
+            (1..=total)
+                .map(|id| {
+                    entry(
+                        id,
+                        if id % 2 == 0 {
+                            LogLevel::Warn
+                        } else {
+                            LogLevel::Info
+                        },
+                    )
+                })
+                .collect(),
+        );
+        assert_eq!(logs.total_len(), LOG_UI_CAPACITY);
+        assert_eq!(logs.filtered_len(), LOG_UI_CAPACITY);
+        assert_eq!(logs.visible_entry(0).map(|e| e.id), Some(total));
+        assert_eq!(
+            logs.entries.front().map(|e| e.id),
+            Some(total - LOG_UI_CAPACITY as u64 + 1)
+        );
+
+        logs.set_level(Some(LogLevel::Warn));
+        let warn_count = logs.filtered_len();
+        assert_eq!(warn_count, LOG_UI_CAPACITY / 2);
+        assert!(logs.filtered.iter().all(|e| e.level == LogLevel::Warn));
+
+        let next = total + 1;
+        logs.push_batch((next..next + 4).map(|id| entry(id, LogLevel::Warn)));
+        assert_eq!(logs.total_len(), LOG_UI_CAPACITY);
+        // Four oldest entries (two Info, two Warn) are evicted, four Warn added.
+        assert_eq!(logs.filtered_len(), warn_count + 2);
+        assert_eq!(logs.visible_entry(0).map(|e| e.id), Some(next + 3));
+        assert!(
+            logs.filtered.iter().all(|e| e.level == LogLevel::Warn),
+            "filtered view must stay aligned after bounded pops"
+        );
+        assert_eq!(logs.entries.back().map(|e| e.id), Some(next + 3));
+    }
 }
 
 #[cfg(test)]

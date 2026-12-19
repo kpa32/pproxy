@@ -18,7 +18,7 @@ use crate::pipe::{self, ConnectedPipe, ReadOutcome};
 use crate::process::{self, Arch, ProcessInfo};
 use crate::profile_test::{self, TestError, TestOutcome};
 
-pub const LOG_CAPACITY: usize = 2000;
+pub const LOG_CAPACITY: usize = 20_000;
 const SESSION_POLL_INTERVAL: Duration = Duration::from_millis(150);
 const STATE_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 const DISCOVERY_LISTEN_WAIT: Duration = Duration::from_millis(300);

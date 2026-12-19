@@ -2,11 +2,38 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarHandle, ScrollbarMode};
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use crate::theme::Palette;
+use crate::theme::{Palette, with_alpha};
+
+/// Always-visible themed vertical scrollbar overlaid on a relative wrapper
+/// around a list (works with `UniformListScrollHandle` and `ScrollHandle`).
+pub fn vertical_scrollbar<H: ScrollbarHandle + Clone>(handle: &H, p: &Palette) -> Scrollbar {
+    let thumb_color = with_alpha(p.muted_fg, if p.is_dark { 0.45 } else { 0.42 });
+    let thumb_hover = with_alpha(p.muted_fg, 0.64);
+    let thumb_active = with_alpha(p.muted_fg, 0.80);
+    let track_color = with_alpha(p.muted_fg, if p.is_dark { 0.10 } else { 0.08 });
+    Scrollbar::vertical(handle)
+        .viewport_from_layout()
+        .mode(ScrollbarMode::Always)
+        .styles(move |styles| {
+            styles
+                .track(|style| style.width(px(11.)).bg(track_color))
+                .thumb(|style| {
+                    style
+                        .width(px(6.))
+                        .inset(px(2.5))
+                        .radius(px(999.))
+                        .min_length(px(28.))
+                        .bg(thumb_color)
+                })
+                .thumb_hover(|style| style.width(px(7.)).inset(px(2.)).bg(thumb_hover))
+                .thumb_active(|style| style.width(px(7.)).inset(px(2.)).bg(thumb_active))
+        })
+}
 
 pub fn page_header(title: &str, subtitle: &str, actions: impl IntoElement, p: &Palette) -> Div {
     h_flex()

@@ -33,7 +33,7 @@ cargo test -p pproxy-testkit --test e2e -- --nocapture
 | `pproxy-core` | 配置增删改 / 规则归一化 / 校验、默认策略 `Block` 与缺省字段反序列化、配置存储原子写与 BOM / 损坏 / 版本处理、`~/.pproxy` 默认路径、SOCKS5 客户端编解码与错误分支、HTTP CONNECT 编解码、假 IP 池分配 / 回查 / 淘汰、绕过规则边界、IPC 分帧与超限保护、i18n 选择 |
 | `pproxy-injector` | 进程枚举与快照缓存（重复刷新复用 path / arch）/ 架构查询 / 存活判断 / 模块基址、DLL 与 WOW64 辅助程序查找、WOW64 地址输出解析、管道客户端连接超时 / 往返 / 多帧合并 / EOF、出口探针与拒绝路径、引擎配置持久化 / 日志环形缓冲 / 错误路径 |
 | `pproxy-hook` | sockaddr ↔ Target 转换（IPv4/IPv6/IPv4-mapped）、代理 sockaddr 构造、DNS 决策矩阵、服务名解析、伪造 ADDRINFO 链表构造、路由判定（本地 / 局域网 / 公网 / 假 IP）、主机名解析、UDP 最近目的映射、FD_SET / WSABUF 辅助函数、Hook 管道服务端与客户端断开重建、事件线程阻塞连接时的安全停止（CancelSynchronousIo）、Windows connect 失败后 socket 可复用性 |
-| `pproxy-app` | 品牌托盘 `HICON` 生成、多分辨率 ICO 生成（PNG 载荷校验）、进程图标提取（当前可执行文件 → 合法 PNG）、缺失路径返回 `None`、托盘消息窗口创建 / 清理、托盘提示文本截断、便携模式配置路径解析、16:9 窗口尺寸适配高 DPI 小屏、圆角半径 DPI 缩放、进程视图按 exe 合并分组 / 同名搜索匹配全部实例 / PID 搜索匹配单实例 / 仅已代理过滤、规则名校验（裸文件名、自动补 `.exe`、拒绝路径与通配符） |
+| `pproxy-app` | 品牌托盘 `HICON` 生成、多分辨率 ICO 生成（PNG 载荷校验）、进程图标提取（当前可执行文件 → 合法 PNG）、缺失路径返回 `None`、托盘消息窗口创建 / 清理、托盘提示文本截断、便携模式配置路径解析、16:9 窗口尺寸适配高 DPI 小屏、圆角半径 DPI 缩放、进程视图按 exe 合并分组 / 同名搜索匹配全部实例 / PID 搜索匹配单实例 / 仅已代理过滤、规则名校验（裸文件名、自动补 `.exe`、拒绝路径与通配符）、日志状态模型（筛选视图增量更新/最新在上、20,000 条容量淘汰与筛选对齐） |
 
 ### 2. 端到端测试（`crates/pproxy-testkit/tests/e2e.rs`）
 
